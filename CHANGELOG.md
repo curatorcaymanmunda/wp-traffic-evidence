@@ -67,4 +67,4 @@ First public release.
 
 ### Licence
 
-- Dedicated to the public domain under CC0 1.0 Universal: free for any use, no credit required.
+- Dedicated to the public domain by CuratorOfCaymanMunda under CC0 1.0 Universal: free for any use, no credit required.

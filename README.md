@@ -1,5 +1,7 @@
 # wp-traffic-evidence
 
+A CaymanMunda project.
+
 Read-only traffic and security analysis for WordPress sites, straight from the web server's access logs.
 
 It answers two questions without JavaScript trackers, cookies or third-party services:
@@ -290,8 +292,6 @@ Results are identical with any number of workers; the self-test checks this. `--
 
 ## License
 
-Created by **CuratorOfCaymanMunda**.
+To the extent possible under law, CuratorOfCaymanMunda has waived all copyright and related or neighboring rights to wp-traffic-evidence, under [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/). The full text is in [LICENSE](LICENSE).
 
-Public domain: to the extent possible under law, CuratorOfCaymanMunda has waived all copyright and related or neighboring rights to wp-traffic-evidence under [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/). The full legal text is in [LICENSE](LICENSE).
-
-You may use, copy, change, redistribute and sell it, alone or inside your own code, for any purpose, without asking and without giving credit. Credit is welcome but not required. CC0 grants no patent or trademark rights, and the program comes with no warranty.
+You may use, copy, change, redistribute and sell it, alone or inside your own code, for any purpose, without asking and without giving credit. CC0 grants no patent or trademark rights, and the program comes with no warranty.
