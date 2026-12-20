@@ -20,11 +20,14 @@ It never changes firewall rules, never contacts the logged addresses and never
 claims to identify people. See README.md for setup, log formats and settings.
 
 Speed: rotated logs last written before the period are skipped; large logs are
-parsed by worker threads on free-threaded Python (python3.14t) or by worker
-processes otherwise; .gz files can be read through igzip or pigz.
+parsed and classified by worker threads on free-threaded Python (python3.14t),
+each with its own caches, or parsed by worker processes otherwise; .gz files can
+be read through igzip or pigz.
 
-A CaymanMunda project. Dedicated to the public domain by CuratorOfCaymanMunda
-under CC0 1.0 Universal: https://creativecommons.org/publicdomain/zero/1.0/
+Created by CuratorOfCaymanMunda. To the extent possible under law,
+CuratorOfCaymanMunda has waived all copyright and related or neighboring rights
+to wp-traffic-evidence: CC0 1.0 Universal,
+https://creativecommons.org/publicdomain/zero/1.0/
 SPDX-License-Identifier: CC0-1.0
 """
 from __future__ import annotations
@@ -41,7 +44,6 @@ import io
 import ipaddress
 import json
 import lzma
-import math
 import os
 import re
 import shutil
@@ -57,7 +59,7 @@ import multiprocessing
 import sysconfig
 import threading
 from collections import Counter, defaultdict, deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import date, datetime, time as dt_time, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -66,8 +68,11 @@ from typing import Iterable, Optional, TextIO
 from urllib.parse import parse_qs, unquote, unquote_plus, urlsplit
 
 PROGRAM = "wp-traffic-evidence"
+__author__ = "CuratorOfCaymanMunda"
 VERSION = 1
-RELEASE = "1.0.0"
+RELEASE = "1.0.1"
+DEFAULT_CONFIG_FILE = "/etc/wp-traffic-evidence.conf"
+CONFIG_WARNINGS: list[str] = []
 
 def _config_file_problem(st: os.stat_result, *, folder: bool = False) -> Optional[str]:
     """Check metadata from the open descriptor. The config can name the GeoIP command."""
@@ -121,14 +126,6 @@ def _load_config_file(path: str) -> None:
         if key.startswith("WTE_") and key not in os.environ:
             os.environ[key] = value
 
-CONFIG_FILE = os.environ.get("WTE_CONFIG", "/etc/wp-traffic-evidence.conf")
-_load_config_file(CONFIG_FILE)
-
-LOG_DIR = os.environ.get("WTE_LOG_DIR", "/var/log/httpd" if os.path.isdir("/var/log/httpd") else "/var/log/apache2")
-OUTPUT_DIR = os.environ.get("WTE_OUTPUT_DIR", os.path.expanduser("~/wp-traffic-evidence-reports"))
-BAN_LOG = os.environ.get("WTE_BAN_LOG", "")  # optional extra ban log(s), path-separated, globs allowed
-EDGE_LOG_DIR = os.environ.get("WTE_EDGE_LOG_DIR", "/var/log/edge")
-CACHE_DIR = os.environ.get("WTE_CACHE_DIR", "/var/cache/wp-traffic-evidence")
 def available_cpus() -> int:
     count = getattr(os, "process_cpu_count", os.cpu_count)() or 1
     if hasattr(os, "sched_getaffinity"):
@@ -143,9 +140,8 @@ def _default_workers(value: Optional[str] = None) -> int:
     if number > 0:
         return min(number, 64)
     return max(1, min(available_cpus() - 1, 6))
-WORKERS = _default_workers()
+
 FREE_THREADED = hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled()
-PARALLEL_MODE = os.environ.get("WTE_PARALLEL", "auto").strip().lower()  # auto | threads | processes
 
 def parallel_kind() -> str:
     if PARALLEL_MODE in ("threads", "processes"):
@@ -164,56 +160,55 @@ PARALLEL_CHUNK_LINES = 20000
 PARALLEL_CHUNK_BYTES = 4 * 1024 * 1024  # a block also ends at about this much text
 # A file last written this long before the period cannot hold lines inside it.
 SKIP_MARGIN_SECONDS = 600
-# Addresses the front servers connect to the origin from (Apache %{c}a). Empty: no bypass check.
-FRONT_PEERS = frozenset(p.strip() for p in os.environ.get("WTE_FRONT_PEERS", "").split(",") if p.strip())
-# HAProxy frontend names: a 503 "<frontend>/<NOSRV>" is a refusal, any other backend's is "origin unreachable".
-EDGE_FRONTENDS = frozenset(p.strip() for p in os.environ.get("WTE_EDGE_FRONTENDS", "http_in,https_in").split(",") if p.strip())
-_LOCAL_PEERS: Optional[frozenset[str]] = None
-
-def local_peers() -> frozenset[str]:
-    """This machine's own addresses (WTE_LOCAL_PEERS overrides): requests from them are this machine itself."""
-    global _LOCAL_PEERS
-    if _LOCAL_PEERS is None:
-        found = {"127.0.0.1", "::1"}
-        override = os.environ.get("WTE_LOCAL_PEERS")
-        if override is not None:
-            found.update(p.strip() for p in override.split(",") if p.strip())
-        else:
-            try:
-                out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=3, check=False).stdout
-                found.update(out.split())
-            except (OSError, subprocess.SubprocessError):
-                pass
-        _LOCAL_PEERS = frozenset(found)
-    return _LOCAL_PEERS
-# Optional: the moment the origin log's first field became the requested Host
-# (%{Host}i). If it used to hold %v (the ServerName), lines before this moment
-# are attributed to the pseudo-site "pre-host-field". ISO 8601, e.g. 2026-01-31T14:40:00Z.
-HOST_FIELD_SINCE_FILE = os.environ.get("WTE_HOST_FIELD_SINCE_FILE", "/var/lib/wp-traffic-evidence/host-field-since")
-def _host_field_since_text() -> str:
-    value = os.environ.get("WTE_HOST_FIELD_SINCE", "").strip()
-    if value:
-        return value
-    try:
-        return Path(HOST_FIELD_SINCE_FILE).read_text(encoding="utf-8").strip()
-    except OSError:
-        return ""
-HOST_FIELD_SINCE_TEXT = _host_field_since_text()
-MANIFEST = os.environ.get("WTE_MANIFEST", os.path.join(CACHE_DIR, "manifest.json"))
-DEFAULT_NETBLOCK_FILE = os.path.join(CACHE_DIR, "netblocks.json")
-NETBLOCK_FILE = os.environ.get("WTE_NETBLOCKS", DEFAULT_NETBLOCK_FILE if os.path.isfile(DEFAULT_NETBLOCK_FILE) else "")
-FAIL2BAN_JAIL = os.environ.get("WTE_FAIL2BAN_JAIL", "")  # a local jail whose current bans to show
-GEOIP_CMD = os.environ.get("WTE_GEOIP_CMD", shutil.which("geoiplookup") or "")
-GEOIP_DB = os.environ.get("WTE_GEOIP_DB", "")
-DOCROOTS_DEFAULT = [p for p in os.environ.get("WTE_DOCROOTS", "/var/www/html").split(os.pathsep) if p]
-WINDOW_ANCHOR = os.environ.get("WTE_WINDOW_ANCHOR", "sliding").strip().lower()
 AS_OF: Optional[datetime] = None
 MAX_STORED_UNPARSED = 100
 REPORT_WIDTH = 100
 FLEET_SAMPLE_LIMIT = 200
 GEOIP_COMMAND_BUDGET = 40
 DEFAULT_SITE_ALIASES: dict[str, str] = {}  # log label -> site host, e.g. {"blog": "blog.example.com"}; see WTE_SITE_ALIASES
-CONFIG_WARNINGS: list[str] = []
+
+
+def _address_set(label: str, text: str, *, warn: bool = True) -> frozenset[str]:
+    """Comma- or space-separated IP addresses, each in the spelling the log parser
+    produces (compressed IPv6; IPv4 for an IPv4-mapped address), so they compare equal."""
+    found: set[str] = set()
+    for token in re.split(r"[\s,]+", text):
+        token = token.strip().strip("[]")
+        if not token:
+            continue
+        try:
+            address = ipaddress.ip_address(token)
+        except ValueError:
+            if warn:
+                CONFIG_WARNINGS.append(f"{label}: {token!r} is not an IP address; ignored")
+            continue
+        found.add(str(getattr(address, "ipv4_mapped", None) or address))
+    return frozenset(found)
+
+
+def local_peers() -> frozenset[str]:
+    """This machine's own addresses (WTE_LOCAL_PEERS overrides): requests from them are this machine itself."""
+    global _LOCAL_PEERS
+    if _LOCAL_PEERS is None:
+        found = {"127.0.0.1", "::1"}
+        try:
+            out = subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=3, check=False).stdout
+            found.update(_address_set("hostname -I", out, warn=False))
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _LOCAL_PEERS = frozenset(found)
+    return _LOCAL_PEERS
+
+
+def _host_field_since_text(path: str) -> str:
+    value = os.environ.get("WTE_HOST_FIELD_SINCE", "").strip()
+    if value:
+        return value
+    try:
+        return Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
 
 def env_int(name: str, default: int, minimum: int, maximum: int) -> int:
     try:
@@ -225,11 +220,64 @@ def env_int(name: str, default: int, minimum: int, maximum: int) -> int:
         CONFIG_WARNINGS.append(f"{name}: invalid value; using {default}")
         return default
 
-EVIDENCE_SECONDS = env_int("WTE_EVIDENCE_SECONDS", 120, 1, 3600)
-PROBE_CONTEXT_SECONDS = env_int("WTE_PROBE_CONTEXT_SECONDS", 300, 1, 3600)
-FLEET_MIN_NODES = env_int("WTE_FLEET_MIN_NODES", 3, 2, 10000)
-FINGERPRINT_PATH_LIMIT = env_int("WTE_FINGERPRINT_PATH_LIMIT", 10000, 10, 1000000)
-PROBE_DETAIL_LIMIT = env_int("WTE_PROBE_DETAIL_LIMIT", 50000, 1, 1000000)
+
+def configure() -> None:
+    """Set every WTE_* setting from the environment.
+
+    Importing this module only reads the environment. The command line (main) first
+    copies the trusted config file's WTE_* lines into the environment, then calls this
+    again, so the environment still wins over the file."""
+    global LOG_DIR, OUTPUT_DIR, BAN_LOG, EDGE_LOG_DIR, CACHE_DIR, WORKERS, PARALLEL_MODE
+    global FRONT_PEERS, EDGE_FRONTENDS, HOST_FIELD_SINCE_FILE, HOST_FIELD_SINCE_TEXT
+    global MANIFEST, DEFAULT_NETBLOCK_FILE, NETBLOCK_FILE, FAIL2BAN_JAIL, GEOIP_CMD, GEOIP_DB
+    global DOCROOTS_DEFAULT, WINDOW_ANCHOR, EVIDENCE_SECONDS, PROBE_CONTEXT_SECONDS
+    global FLEET_MIN_NODES, FINGERPRINT_PATH_LIMIT, PROBE_DETAIL_LIMIT, CHROME_ASSETS, GZIP_TOOL
+    global _LOCAL_PEERS, _HOST_FIELD_SINCE, _HOST_FIELD_INVALID_TEXT, _GZIP_COMMANDS
+    env = os.environ.get
+    CONFIG_WARNINGS.clear()
+    LOG_DIR = env("WTE_LOG_DIR", "/var/log/httpd" if os.path.isdir("/var/log/httpd") else "/var/log/apache2")
+    OUTPUT_DIR = env("WTE_OUTPUT_DIR", os.path.expanduser("~/wp-traffic-evidence-reports"))
+    BAN_LOG = env("WTE_BAN_LOG", "")  # optional extra ban log(s), path-separated, globs allowed
+    EDGE_LOG_DIR = env("WTE_EDGE_LOG_DIR", "/var/log/edge")
+    CACHE_DIR = env("WTE_CACHE_DIR", "/var/cache/wp-traffic-evidence")
+    WORKERS = _default_workers()
+    PARALLEL_MODE = env("WTE_PARALLEL", "auto").strip().lower()  # auto | threads | processes
+    # Addresses the front servers connect to the origin from (Apache %{c}a). Empty: no bypass check.
+    FRONT_PEERS = _address_set("WTE_FRONT_PEERS", env("WTE_FRONT_PEERS", ""))
+    # This machine's own addresses for the bypass check; None means "ask hostname -I when needed".
+    override = env("WTE_LOCAL_PEERS")
+    _LOCAL_PEERS = (None if override is None
+                    else frozenset({"127.0.0.1", "::1"} | _address_set("WTE_LOCAL_PEERS", override)))
+    # HAProxy frontend names: a 503 "<frontend>/<NOSRV>" is a refusal, any other backend's is "origin unreachable".
+    EDGE_FRONTENDS = frozenset(p.strip() for p in env("WTE_EDGE_FRONTENDS", "http_in,https_in").split(",") if p.strip())
+    # Optional: the moment the origin log's first field became the requested Host
+    # (%{Host}i). If it used to hold %v (the ServerName), lines before this moment
+    # are attributed to the pseudo-site "pre-host-field". ISO 8601, e.g. 2026-01-31T14:40:00Z.
+    HOST_FIELD_SINCE_FILE = env("WTE_HOST_FIELD_SINCE_FILE", "/var/lib/wp-traffic-evidence/host-field-since")
+    HOST_FIELD_SINCE_TEXT = _host_field_since_text(HOST_FIELD_SINCE_FILE)
+    _HOST_FIELD_SINCE = None
+    _HOST_FIELD_INVALID_TEXT = None
+    MANIFEST = env("WTE_MANIFEST", os.path.join(CACHE_DIR, "manifest.json"))
+    DEFAULT_NETBLOCK_FILE = os.path.join(CACHE_DIR, "netblocks.json")
+    NETBLOCK_FILE = env("WTE_NETBLOCKS", DEFAULT_NETBLOCK_FILE if os.path.isfile(DEFAULT_NETBLOCK_FILE) else "")
+    FAIL2BAN_JAIL = env("WTE_FAIL2BAN_JAIL", "")  # a local jail whose current bans to show
+    GEOIP_CMD = env("WTE_GEOIP_CMD", shutil.which("geoiplookup") or "")
+    GEOIP_DB = env("WTE_GEOIP_DB", "")
+    DOCROOTS_DEFAULT = [p for p in env("WTE_DOCROOTS", "/var/www/html").split(os.pathsep) if p]
+    WINDOW_ANCHOR = env("WTE_WINDOW_ANCHOR", "sliding").strip().lower()
+    EVIDENCE_SECONDS = env_int("WTE_EVIDENCE_SECONDS", 120, 1, 3600)
+    PROBE_CONTEXT_SECONDS = env_int("WTE_PROBE_CONTEXT_SECONDS", 300, 1, 3600)
+    FLEET_MIN_NODES = env_int("WTE_FLEET_MIN_NODES", 3, 2, 10000)
+    FINGERPRINT_PATH_LIMIT = env_int("WTE_FINGERPRINT_PATH_LIMIT", 10000, 10, 1000000)
+    PROBE_DETAIL_LIMIT = env_int("WTE_PROBE_DETAIL_LIMIT", 50000, 1, 1000000)
+    # Upload-relative paths of site chrome (logos, icons) that every page loads: not evidence of reading.
+    CHROME_ASSETS = frozenset(p.strip().lstrip("/") for p in env("WTE_CHROME_ASSETS", "").split(",") if p.strip())
+    GZIP_TOOL = env("WTE_GZIP_TOOL", "auto").strip().lower()  # auto | igzip | pigz | python
+    _GZIP_COMMANDS = {}
+
+
+configure()  # environment only; main() adds the config file
+
 _COLOR_ENABLED = sys.stdout.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
 
 # Your own servers and tunnels go in WTE_INTERNAL_CIDRS (comma-separated); they are
@@ -365,9 +413,6 @@ BUILTIN_NETBLOCKS = (
     ("178.79.128.0/17", "Linode", "DATACENTER"),
 )
 
-# Upload-relative paths of site chrome (logos, icons) that every page loads: not evidence of reading.
-CHROME_ASSETS = frozenset(p.strip().lstrip("/") for p in os.environ.get("WTE_CHROME_ASSETS", "").split(",") if p.strip())
-
 class C:
     RED = "\033[0;31m" if _COLOR_ENABLED else ""
     GREEN = "\033[0;32m" if _COLOR_ENABLED else ""
@@ -380,6 +425,10 @@ class C:
     DIM = "\033[2m" if _COLOR_ENABLED else ""
 
 ANSI = re.compile(r"\033\[[0-9;]*m")
+ABSOLUTE_URL = re.compile(r"^https?://", re.I)
+# urlsplit keeps one cache for the whole process. Parser threads call the plain
+# function and keep their own memo (see _identity), so they never wait on each other.
+_split_url = getattr(urlsplit, "__wrapped__", urlsplit)
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -415,7 +464,7 @@ def parse_csv_env(name: str, defaults: Iterable[str] = ()) -> list[str]:
 
 def atomic_write_text(path: str, text: str) -> None:
     target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)  # reports hold visitors' addresses
     fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -729,9 +778,6 @@ def _discover_logs(directory: str, patterns: Iterable[str]) -> list[str]:
             found.add(path)
     return sorted(found)
 
-GZIP_TOOL = os.environ.get("WTE_GZIP_TOOL", "auto").strip().lower()  # auto | igzip | pigz | python
-_GZIP_COMMANDS: dict[str, Optional[tuple[str, ...]]] = {}
-
 def gzip_command() -> Optional[tuple[str, ...]]:
     """External decompressor for .gz logs, or None for Python's gzip module."""
     if GZIP_TOOL not in _GZIP_COMMANDS:
@@ -825,10 +871,15 @@ VHOST_ENVELOPE_RE = re.compile(
     r"^(?P<host>\S+)\s+(?P<ip>\S+)\s+\S+\s+\S+\s+\[(?P<stamp>[^\]]+)\]\s*(?P<tail>.*)$"
 )
 
+# Quoted fields as Apache writes them (and HAProxy with the +E flag): a quote inside
+# a field is always escaped as \", so a client cannot close a field early and shift
+# the status, size or front-server fields after it. Lines with bare quotes inside a
+# field do not match and are reported as unparsed, never silently misread.
+_QUOTED_FIELD = r'[^"\\]*(?:\\.[^"\\]*)*'
 # Front-server lines carry "backend/server termination-state" after the user agent.
 TAIL_RE = re.compile(
-    r'^(?P<request>.*)\s+(?P<status>\d{3}|-)\s+(?P<size>\S+)\s+'
-    r'"(?P<referer>.*)"\s+"(?P<ua>.*)"(?P<extra>(?:\s+[^\s"]+)*)\s*$'
+    rf'^"(?P<request>{_QUOTED_FIELD})"\s+(?P<status>\d{{3}}|-)\s+(?P<size>\S+)\s+'
+    rf'"(?P<referer>{_QUOTED_FIELD})"\s+"(?P<ua>{_QUOTED_FIELD})"(?P<extra>(?:\s+[^\s"]+)*)\s*$'
 )
 
 REQUEST_RE = re.compile(
@@ -861,9 +912,6 @@ class LogRecord:
     edge_server: str = ""       # HAProxy backend/server; ".../<NOSRV>" = answered by the front server
     edge_term: str = ""         # HAProxy termination state, e.g. PR-- for a denied request
     peer: str = ""              # origin only: the connection's own address (Apache %{c}a), if logged
-
-_HOST_FIELD_SINCE: Optional[datetime] = None
-_HOST_FIELD_INVALID_TEXT: Optional[str] = None
 
 def host_field_since() -> Optional[datetime]:
     global _HOST_FIELD_SINCE, _HOST_FIELD_INVALID_TEXT
@@ -957,8 +1005,6 @@ def parse_record(envelope: LogEnvelope, domain: str, logfile: str,
     if not match:
         return None, "cannot-parse-status/referer/ua"
     request_field = match.group("request").strip()
-    if len(request_field) >= 2 and request_field[0] == '"' and request_field[-1] == '"':
-        request_field = request_field[1:-1]
     req_match = REQUEST_RE.match(request_field)
     if req_match:
         method = req_match.group("method").upper()
@@ -977,11 +1023,11 @@ def parse_record(envelope: LogEnvelope, domain: str, logfile: str,
     extra = (match.group("extra") or "").split()
     if envelope.host:
         domain = site_from_host(envelope.host, envelope.timestamp, site_normaliser)
-    if source == "edge" and re.match(r"^https?://", target, re.I):
+    if source == "edge" and ABSOLUTE_URL.match(target):
         # HTTP/2 requests are logged by HAProxy in absolute form. Same host -> origin form,
         # so pages match the origin's lines; a foreign host (proxy probing) stays absolute.
         try:
-            u = urlsplit(target)
+            u = _split_url(target)
             if normalise_host(u.hostname or "") == domain:
                 target = (u.path or "/") + ("?" + u.query if u.query else "")
         except ValueError:
@@ -1076,6 +1122,14 @@ def query_current_fail2ban(jail: str) -> tuple[Optional[set[str]], str]:
     if not recognised:
         return None, f"fail2ban jail {jail}: unrecognised status output"
     return current, f"fail2ban jail {jail}"
+
+def login_action(target: str) -> str:
+    """The wp-login.php action named in the URL, "login" when none. WordPress also
+    answers password resets, registrations and post passwords with a 302."""
+    values = query_parameters(target).get("action")
+    action = decode_for_detection(values[-1]).strip() if values else ""
+    return safe_text(action, 40) or "login"
+
 
 def ban_tag(ip: str, bans: BanData) -> str:
     if bans.current is not None and ip in bans.current:
@@ -1206,9 +1260,21 @@ def _prefixes_cloudflare(payload: dict) -> list[tuple[str, str]]:
     return out
 
 WPCONF_DEFINE = re.compile(
-    r"""define\s*\(\s*['"](?P<key>DB_NAME|DB_USER|DB_PASSWORD|DB_HOST)['"]\s*,"""
-    r"""\s*['"](?P<val>[^'"]*)['"]\s*\)"""
+    r"""define\s*\(\s*['"](?P<key>DB_NAME|DB_USER|DB_PASSWORD|DB_HOST)['"]\s*,\s*"""
+    r"""(?:'(?P<single>[^'\\]*(?:\\.[^'\\]*)*)'|"(?P<double>[^"\\]*(?:\\.[^"\\]*)*)")\s*\)"""
 )
+
+
+def _php_string(match: re.Match) -> str:
+    """The value of a literal PHP string, as PHP reads it."""
+    single = match.group("single")
+    if single is not None:
+        return re.sub(r"\\([\\'])", r"\1", single)  # single quotes know only \\ and \'
+    double = match.group("double")
+    if "$" in double or "\\" in double:
+        raise ValueError(f"{match.group('key')}: double-quoted value with $ or \\ is not evaluated; "
+                         "use single quotes in wp-config.php")
+    return double
 
 WPCONF_PREFIX = re.compile(
     r"""\$table_prefix\s*=\s*['"](?P<val>[^'"]*)['"]"""
@@ -1290,9 +1356,9 @@ def target_path(target: str) -> str:
     value = target or "-"
     if value in ("-", "*"):
         return value
-    if re.match(r"^https?://", value, re.I):
+    if ABSOLUTE_URL.match(value):
         try:
-            return urlsplit(value).path or "/"
+            return _split_url(value).path or "/"
         except ValueError:
             return value.split("?", 1)[0]
     return value.split("?", 1)[0].split("#", 1)[0] or "/"
@@ -1331,38 +1397,47 @@ class TargetFlags:
     surface: str = ""
 
 
-@lru_cache(maxsize=32768)
+_SLASHES = re.compile(r"/+")
+_WP_JSON = re.compile(r"(?:^|/)wp-json(?:/|$)(.*)")
+_ADMIN_SUFFIX = re.compile(r"/(?:wp-admin(?:/|$)|wp-login\.php(?:$|/)|wp-cron\.php$|xmlrpc\.php$)")
+_WP_LOGIN = re.compile(r"(?:^|/)wp-login\.php(?:$|/)")
+_FEED = re.compile(r"(?:^|/)(?:feed|rss|rss2|atom)(?:/[^/]*)?/?$")
+_EMBED = re.compile(r"/(?:embed|oembed)/?$")
+_ERROR_PAGE = re.compile(r"(?:^|/)(?:error-404|404|not-found)(?:\.(?:html?|php))?/?$")
+_SITEMAP = re.compile(r"(?:^|/)[^/]*sitemap[^/]*\.xml$")
+_REST_USERS = re.compile(r"^/wp/v2/users(?:/|$)")
+_SCANNER_ENDPOINT = re.compile(r"(?:^|/)(?:setup-config|shell|cmd|eval|filemanager)(?:[./]|$)")
+
+
 @lru_cache(maxsize=1 << 15)
 def classify_target(method: str, target: str, request_field: str) -> TargetFlags:
     path = target_path(target)
-    low = re.sub(r"/+", "/", decode_for_detection(path))
+    low = _SLASHES.sub("/", decode_for_detection(path))
     detection = decode_for_detection(f"{target} {request_field}", plus=True)
     params = query_parameters(target)
     # Query keys are structural. Search text containing 'rest_route=' is not a route.
     route_values = params.get("rest_route", [])
-    pretty = re.search(r"(?:^|/)wp-json(?:/|$)(.*)", low)
+    pretty = _WP_JSON.search(low)
     route = "/" + pretty.group(1).lstrip("/") if pretty else ""
     if route_values:
         route = "/" + decode_for_detection(route_values[0]).lstrip("/")
-    admin = bool(ADMIN_PATH_PATTERN.search(low)) or bool(
-        re.search(r"/(?:wp-admin(?:/|$)|wp-login\.php(?:$|/)|wp-cron\.php$|xmlrpc\.php$)", low)
-    )
-    wp_login = bool(re.search(r"(?:^|/)wp-login\.php(?:$|/)", low))
+    admin = bool(ADMIN_PATH_PATTERN.search(low) or _ADMIN_SUFFIX.search(low))
+    wp_login = bool(_WP_LOGIN.search(low))
     category = "CONTENT"
     if admin:
         category = "ADMIN"
     elif pretty or "rest_route" in params:
         category = "API"
-    elif re.search(r"(?:^|/)(?:feed|rss|rss2|atom)(?:/[^/]*)?/?$", low) or "feed" in params:
+    elif _FEED.search(low) or "feed" in params:
         category = "FEED"
-    elif re.search(r"/(?:embed|oembed)/?$", low) or params.get("embed") in (["true"], ["1"]):
+    elif _EMBED.search(low) or params.get("embed") in (["true"], ["1"]):
         category = "EMBED"
-    elif re.search(r"(?:^|/)(?:error-404|404|not-found)(?:\.(?:html?|php))?/?$", low):
+    elif _ERROR_PAGE.search(low):
         category = "ERROR_DESTINATION"
-    elif AUXILIARY_PATH_PATTERN.search(low) or re.search(r"(?:^|/)[^/]*sitemap[^/]*\.xml$", low):
+    elif AUXILIARY_PATH_PATTERN.search(low) or _SITEMAP.search(low):
         category = "AUXILIARY"
     surface = ""
-    if re.match(r"^/wp/v2/users(?:/|$)", route):
+    if _REST_USERS.match(route):
         surface = "REST_USERS"  # Public API surface, not proof of enumeration abuse.
     elif route.rstrip("/") == "/batch/v1":
         surface = "REST_BATCH"
@@ -1377,15 +1452,33 @@ def classify_target(method: str, target: str, request_field: str) -> TargetFlags
         base = os.path.basename(low.rstrip("/"))
         if base.endswith(SUSPICIOUS_SCRIPT_SUFFIXES) and base not in ALLOWED_PUBLIC_SCRIPTS:
             reason = "unexpected-script"
-        elif re.search(r"(?:^|/)(?:setup-config|shell|cmd|eval|filemanager)(?:[./]|$)", low):
+        elif _SCANNER_ENDPOINT.search(low):
             reason = "scanner-endpoint"
     kind = path_kind(unquote(path))
     return TargetFlags(path, kind, category not in {"CONTENT", "ADMIN"}, admin,
                        wp_login, bool(reason), reason, category, surface)
 
 
+_IDENTITY_MEMO = threading.local()
+
+
 def _identity(value: str) -> tuple[str, str]:
-    text = str(value or "").strip()
+    """(host, base path) of a URL, host name or log label. Memoised per thread:
+    the same few site identities are looked up for nearly every request."""
+    memo = getattr(_IDENTITY_MEMO, "memo", None)
+    if memo is None:
+        memo = _IDENTITY_MEMO.memo = {}
+    key = str(value or "")
+    found = memo.get(key)
+    if found is None:
+        if len(memo) >= 1 << 16:
+            memo.clear()
+        found = memo[key] = _parse_identity(key)
+    return found
+
+
+def _parse_identity(value: str) -> tuple[str, str]:
+    text = value.strip()
     if not text:
         return "", "/"
     # Parsed Host fields and manifest keys may already have lost URL brackets.
@@ -1397,7 +1490,7 @@ def _identity(value: str) -> tuple[str, str]:
             base = base.split("#", 1)[0].split("?", 1)[0].strip("/")
             return normalise_host(literal), f"/{base}/" if base else "/"
     try:
-        u = urlsplit(text if "://" in text else "//" + text)
+        u = _split_url(text if "://" in text else "//" + text)
         host = normalise_host(u.hostname or "")
         path = "/" + u.path.strip("/") + "/" if u.path.strip("/") else "/"
         return host, path
@@ -1599,6 +1692,10 @@ def classify_manifest_asset(flags: TargetFlags, target: str, lookups: ManifestLo
                             domain: str = "") -> tuple[str, bool]:
     site = lookups.resolve(domain, target)
     candidates = normalize_request_path(target)
+    if site and site.base_path != "/":
+        # A subdirectory multisite serves a subsite's uploads under its own path as well:
+        # /sub/wp-content/uploads/sites/2/x.jpg is /wp-content/uploads/sites/2/x.jpg.
+        candidates += ["/" + c[len(site.base_path):] for c in candidates if c.startswith(site.base_path)]
     if site and any(c in site.chrome for c in candidates):
         return "CHROME", True
     if flags.kind == "IMAGE":
@@ -1950,7 +2047,9 @@ class Analysis:
     bypass_peer: Counter[str] = field(default_factory=Counter)
     bypass_client: Counter[str] = field(default_factory=Counter)
     bypass_target: Counter[str] = field(default_factory=Counter)
-    wplogin_accepted: list[tuple[str, str, str]] = field(default_factory=list)
+    wplogin_accepted: list[tuple[str, str, str]] = field(default_factory=list)  # first 200
+    wplogin_accepted_total: int = 0
+    wplogin_redirected_actions: Counter[str] = field(default_factory=Counter)  # lostpassword, postpass...
 
 
 def edge_answered_by_front(record: LogRecord) -> Optional[bool]:
@@ -2110,9 +2209,14 @@ def process_record(a: Analysis, record: LogRecord, lookups: ManifestLookups,
         a.wplogin_domain[record.domain] += 1
         a.wplogin_status[status_key(record.status)] += 1
         a.wplogin_method[record.method] += 1
-        if record.method == "POST" and record.status == 302 and record.source == "origin" \
-                and len(a.wplogin_accepted) < 200:
-            a.wplogin_accepted.append((record.timestamp.strftime("%Y-%m-%d %H:%M:%SZ"), record.ip, record.domain))
+        if record.method == "POST" and record.status == 302 and record.source == "origin":
+            action = login_action(record.target)
+            if action == "login":
+                a.wplogin_accepted_total += 1
+                if len(a.wplogin_accepted) < 200:
+                    a.wplogin_accepted.append((record.timestamp.strftime("%Y-%m-%d %H:%M:%SZ"), record.ip, record.domain))
+            else:
+                a.wplogin_redirected_actions[action] += 1
     if record.status == 403:
         a.signals["BLOCKED_403"] += 1
         a.blocked_ip[record.ip] += 1
@@ -2188,9 +2292,9 @@ def process_record(a: Analysis, record: LogRecord, lookups: ManifestLookups,
 
 def _content_key(target: str) -> str:
     # Keep query parameters and case. They can identify different content.
-    if re.match(r"^https?://", target, re.I):
+    if ABSOLUTE_URL.match(target):
         try:
-            u = urlsplit(target)
+            u = _split_url(target)
             return u.path + ("?" + u.query if u.query else "")
         except ValueError:
             return target
@@ -2319,7 +2423,9 @@ def _line_blocks(handle: TextIO, size: int = 0, counter: Optional[list] = None):
 
 class _ThreadTools:
     """One worker thread's own caches: uncontended on free-threaded Python.
-    The network index is shared read-only; only its result cache is per thread."""
+    Each wraps the plain function (one cache layer only; the self-test checks this).
+    The network index is shared read-only; only its result cache is per thread.
+    Site identities use a per-thread memo too (_identity)."""
     def __init__(self, networks: NetworkClassifier) -> None:
         self.timestamp = lru_cache(maxsize=1 << 16)(parse_apache_timestamp.__wrapped__)
         self.site = lru_cache(maxsize=1 << 14)(_normal_site.__wrapped__)
@@ -2878,8 +2984,10 @@ def _build_fleet(a: Analysis, networks: NetworkClassifier, members: list[str],
                  {ip: a.clients[ip].probe_hits for ip in members})
 
 
-def detect_fleets(a: Analysis, networks: NetworkClassifier, min_nodes: int = FLEET_MIN_NODES,
+def detect_fleets(a: Analysis, networks: NetworkClassifier, min_nodes: Optional[int] = None,
                   min_requests: int = 20) -> list[Fleet]:
+    if min_nodes is None:
+        min_nodes = FLEET_MIN_NODES
     signatures: defaultdict[tuple, list[str]] = defaultdict(list)
     for ip, fp in a.clients.items():
         if fp.requests >= min_requests and fp.paths_complete:
@@ -3151,7 +3259,8 @@ def _read_wp_config(path: str) -> dict[str, str]:
     creds: dict[str, str] = {}
     for m in WPCONF_DEFINE.finditer(text):
         # PHP keeps the first define() of a constant and ignores later ones.
-        creds.setdefault(m.group("key"), m.group("val"))
+        if m.group("key") not in creds:
+            creds[m.group("key")] = _php_string(m)
     if not all(k in creds for k in ("DB_NAME", "DB_USER", "DB_PASSWORD")):
         raise ValueError("wp-config requires literal DB_NAME/DB_USER/DB_PASSWORD; computed values are not evaluated")
     # A variable takes its last assignment.
@@ -3477,8 +3586,12 @@ def render_report(a: Analysis, bans: BanData, networks: NetworkClassifier,
                   "", *render_containment_section(a, bans), "", *render_probe_details(a),
                   "", "WP-LOGIN / ADMIN", hr(), f"WP-login requests: {a.wplogin_total:,}",
                   "Methods: " + str(dict(a.wplogin_method)), "Statuses: " + str(dict(a.wplogin_status)),
-                  f"Logins accepted by WordPress (POST answered 302): {len(a.wplogin_accepted):,}",
-                  *[f"  {w}  {ip:<40} {d}" for w, ip, d in a.wplogin_accepted[-10:]], *_top(a.wplogin_ip, 10),
+                  f"Logins accepted by WordPress (POST answered 302, no other action in the URL): "
+                  f"{a.wplogin_accepted_total:,}",
+                  *[f"  {w}  {ip:<40} {d}" for w, ip, d in a.wplogin_accepted[-10:]],
+                  "Other wp-login.php actions answered 302 (password reset, registration, post password): "
+                  + (", ".join(f"{k}={v:,}" for k, v in a.wplogin_redirected_actions.most_common()) or "none"),
+                  "Top wp-login.php sources:", *_top(a.wplogin_ip, 10),
                   "", "SERVER ERROR ENDPOINTS", hr(), *_top(a.server_error_url),
                   "", *render_bypass_section(a), "", *render_front_section(a), "", *render_ssh_section(bans),
                   "", *render_manifest_coverage_section(a, lookups),
@@ -3628,6 +3741,8 @@ def analysis_document(a: Analysis, lookups: ManifestLookups, networks: NetworkCl
                               "bypass_clients": dict(a.bypass_client),
                               "bypass_targets": _counter_rows(a.bypass_target)},
             "wp_login_accepted": [{"time": w, "source": i, "site": d} for w, i, d in a.wplogin_accepted],
+            "wp_login_accepted_total": a.wplogin_accepted_total,
+            "wp_login_other_redirects": dict(a.wplogin_redirected_actions),
             "front_ssh": {"files": bans.system_files,
                           "accepted": [{"time": w, "server": f, "user": u, "source": i, "method": m}
                                        for w, f, u, i, m in bans.ssh_accepted],
@@ -3899,6 +4014,8 @@ def run_self_test() -> None:
     _self_test_config(require)
     _self_test_wp_config(require)
     _self_test_front(window, require)
+    _self_test_parsing(window, require)
+    _self_test_threads(require)
     print(f"{PROGRAM} {RELEASE} self-test passed ({checks} offline checks).")
 
 
@@ -4006,22 +4123,22 @@ def _self_test_front(window: TimeWindow, require) -> None:
                 handle.write(f'example.net 8.8.4.4 - - [{legacy:%d/%b/%Y:%H:%M:%S %z}] '
                              f'"GET /old/ HTTP/1.1" 200 700 "-" "{browser}"\n')
             Path(edge, "front1-access.log").write_text("".join([
-                f' example.com 45.1.2.3 - - [{apache}] "GET /wp-login.php HTTP/2.0" 404 0 "-" "{browser}" https_in/<NOSRV> PR-- 0\n',
+                f' example.com 203.0.113.10 - - [{apache}] "GET /wp-login.php HTTP/2.0" 404 0 "-" "{browser}" https_in/<NOSRV> PR-- 0\n',
                 f' example.com 8.8.8.8 - - [{apache}] "GET /story/ HTTP/2.0" 200 900 "-" "{browser}" origin/web1 ---- 12\n',
                 f' example.org 8.8.4.4 - - [{apache}] "GET / HTTP/1.1" 301 0 "-" "curl/8.5 \\"x\\" y" http_in/<NOSRV> LR-- 0\n',
             ]), encoding="utf-8")
             Path(edge, "front2-access.log").write_text(
-                f'example.com 1.2.3.4 - - [{apache}] "GET /x/ HTTP/1.1" 503 217 "-" "{browser}" origin/<NOSRV> SC-- 3\n'
-                f'example.com 1.2.3.4 - - [{apache}] "GET /y/ HTTP/1.1" 200 217 "-" "{browser}"\n'
-                f'- 4.4.4.4 - - [{apache}] "- - -" - 0 "-" "SSL handshake failure" https_in/<CONNERR> ----\n', encoding="utf-8")
+                f'example.com 203.0.113.4 - - [{apache}] "GET /x/ HTTP/1.1" 503 217 "-" "{browser}" origin/<NOSRV> SC-- 3\n'
+                f'example.com 203.0.113.4 - - [{apache}] "GET /y/ HTTP/1.1" 200 217 "-" "{browser}"\n'
+                f'- 203.0.113.44 - - [{apache}] "- - -" - 0 "-" "SSL handshake failure" https_in/<CONNERR> ----\n', encoding="utf-8")
             iso = stamp.isoformat()
             Path(edge, "front1-system.log").write_text("".join([
-                f"{iso} 10.20.1.1 sshd-session[99]: Failed password for invalid user admin from 5.6.7.8 port 4444 ssh2\n",
-                f"{iso} 10.20.1.1 sshd-session[99]: Invalid user admin from 5.6.7.8 port 4444\n",
-                f"{iso} 10.20.1.1 sshd-session[98]: Accepted password for alice from 9.8.7.6 port 5555 ssh2\n",
-                f"{iso} 10.20.1.1 fail2ban.actions[1]: NOTICE [sshd] Ban 5.6.7.8\n",
+                f"{iso} 10.20.1.1 sshd-session[99]: Failed password for invalid user admin from 198.51.100.7 port 4444 ssh2\n",
+                f"{iso} 10.20.1.1 sshd-session[99]: Invalid user admin from 198.51.100.7 port 4444\n",
+                f"{iso} 10.20.1.1 sshd-session[98]: Accepted password for alice from 198.51.100.9 port 5555 ssh2\n",
+                f"{iso} 10.20.1.1 fail2ban.actions[1]: NOTICE [sshd] Ban 198.51.100.7\n",
                 f"{iso} 10.20.1.1 haproxy[12]: Server origin/web1 is DOWN, reason: Layer4 timeout\n",
-                f"{(end+timedelta(days=2)).isoformat()} 10.20.1.1 sshd-session[1]: Failed password for root from 7.7.7.7 port 1 ssh2\n",
+                f"{(end+timedelta(days=2)).isoformat()} 10.20.1.1 sshd-session[1]: Failed password for root from 198.51.100.77 port 1 ssh2\n",
             ]), encoding="utf-8")
             sites = {"example.com": {"siteurl": "https://example.com", "attachments": ["2026/09/cover.webp"],
                                      "uploads_prefix": "/wp-content/uploads/sites/2/"}}
@@ -4034,14 +4151,14 @@ def _self_test_front(window: TimeWindow, require) -> None:
             require(set(a.domain) == {"example.com", LEGACY_SITE, "example.org"}, f"host field normalisation {set(a.domain)}")
             require(a.disposition["INTERNAL"] == 1, "tunnel health check is internal")
             require(evidence_counts(a)["PAGE_IMAGE"] == 1, "multisite uploads path evidence")
-            require(a.wplogin_total == 1 and a.edge_refused_ip["45.1.2.3"] == 1, "admin lock refusals")
+            require(a.wplogin_total == 1 and a.edge_refused_ip["203.0.113.10"] == 1, "admin lock refusals")
             require(a.origin_unreachable == 1 and a.edge_redirect_site["example.org"] == 1, "front-only statuses")
-            require(a.edge_conn_errors["4.4.4.4"] == 1 and a.undated_lines_seen == 0, "TLS errors are not requests")
+            require(a.edge_conn_errors["203.0.113.44"] == 1 and a.undated_lines_seen == 0, "TLS errors are not requests")
             bans = load_ban_data(window)
-            require(bans.ssh_failed["5.6.7.8"] == 1 and bans.ssh_invalid["5.6.7.8"] == 1, "SSH failures")
-            require(len(bans.ssh_accepted) == 1 and bans.ssh_accepted[0][2:4] == ("alice", "9.8.7.6"), "SSH logins")
-            require(bans.f2b_jails["sshd"] == 1 and bans.events_in_window["5.6.7.8"] == 1, "fail2ban bans")
-            require(len(bans.proxy_notices) == 1 and "7.7.7.7" not in bans.ssh_failed, "notices and window bounds")
+            require(bans.ssh_failed["198.51.100.7"] == 1 and bans.ssh_invalid["198.51.100.7"] == 1, "SSH failures")
+            require(len(bans.ssh_accepted) == 1 and bans.ssh_accepted[0][2:4] == ("alice", "198.51.100.9"), "SSH logins")
+            require(bans.f2b_jails["sshd"] == 1 and bans.events_in_window["198.51.100.7"] == 1, "fail2ban bans")
+            require(len(bans.proxy_notices) == 1 and "198.51.100.77" not in bans.ssh_failed, "notices and window bounds")
             text = render_report(a, bans, networks, lookups)
             require("MISMATCH" not in text and "SSH, FAIL2BAN" in text, "front-server report rendering")
             require(site_from_host("[2001:db8::1]:443", end) == "2001:db8::1", "bracketed IPv6 host")
@@ -4087,7 +4204,7 @@ def _self_test_front(window: TimeWindow, require) -> None:
                               "example.com")
             require(parse_record(env, "-", "front1-access.log", "edge")[0].target == "/a/?b=1", "HTTP/2 absolute form")
             peer_lines = [
-                f'example.com 45.1.2.4 - - [{apache}] "POST //wp-login.php HTTP/1.1" 403 300 "-" "{browser}" 172.16.5.1',
+                f'example.com 203.0.113.11 - - [{apache}] "POST //wp-login.php HTTP/1.1" 403 300 "-" "{browser}" 172.16.5.1',
                 f'example.com 8.8.8.8 - - [{apache}] "GET /story/ HTTP/1.1" 200 900 "-" "{browser}" ::ffff:10.20.2.1',
                 f'example.com 10.20.1.2 - - [{apache}] "POST /wp-login.php HTTP/1.1" 302 0 "-" "{browser}" 10.20.1.1',
             ]
@@ -4103,6 +4220,93 @@ def _self_test_front(window: TimeWindow, require) -> None:
             _LOCAL_PEERS = None
             require(not is_external_referrer("https://example.net/x", {"example.com"})
                     and is_external_referrer("https://evil-example.net/", {"example.com"}), "twin referrers")
+
+
+def _self_test_parsing(window: TimeWindow, require) -> None:
+    """Quoted fields, sign-ins, subdirectory multisites, wp-config strings, addresses."""
+    stamp = f"{window.end - timedelta(hours=1):%d/%b/%Y:%H:%M:%S %z}"
+    browser = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36"
+
+    def record(line: str, source: str = "origin") -> Optional[LogRecord]:
+        envelope, _ = extract_envelope(line)
+        return parse_record(envelope, "example.com", "front1-access.log", source)[0] if envelope else None
+
+    escaped = record(f'example.com 192.0.2.1 - - [{stamp}] "GET /.env HTTP/1.1" 404 0 "a\\" 200 99 \\"b" "{browser}"')
+    require(escaped is not None and escaped.status == 404 and escaped.target == "/.env",
+            "escaped quotes stay inside their field")
+    bare = record(f'example.com 192.0.2.1 - - [{stamp}] "GET /.env HTTP/1.1" 403 0 "a" 200 99 "b" "{browser}" '
+                  f'https_in/<NOSRV> PR-- 0', "edge")
+    require(bare is None, "bare quotes cannot shift the status of a front-server line")
+    trailing = record(f'example.com 192.0.2.1 - - [{stamp}] "GET / HTTP/1.1" 200 5 "-" "ends with \\\\"')
+    require(trailing is not None and trailing.ua == "ends with \\\\", "escaped backslash before a closing quote")
+
+    a = Analysis(window)
+    lookups, networks = manifest_from_payload(None), NetworkClassifier()
+    for query in ("", "?action=lostpassword", "?action=postpass", "?action=login", "?redirect_to=%2F"):
+        line = f'example.com 192.0.2.2 - - [{stamp}] "POST /wp-login.php{query} HTTP/1.1" 302 0 "-" "{browser}"'
+        process_record(a, record(line), lookups, networks, set())
+    require(a.wplogin_accepted_total == 3 and dict(a.wplogin_redirected_actions) == {"lostpassword": 1, "postpass": 1},
+            "only sign-ins count as accepted logins")
+
+    sub = manifest_from_payload({"sites": {
+        "main": {"siteurl": "https://example.com", "attachments": ["2026/09/a.jpg"]},
+        "sub": {"siteurl": "https://example.com/sub/", "base_path": "/sub/",
+                "uploads_prefix": "/wp-content/uploads/sites/2/", "attachments": ["2026/09/photo.jpg"]}}})
+    for path in ("/sub/wp-content/uploads/sites/2/2026/09/photo-300x200.jpg", "/wp-content/uploads/sites/2/2026/09/photo.jpg"):
+        flags = classify_target("GET", path, "")
+        require(classify_manifest_asset(flags, path, sub, "example.com")[0] == "LIBRARY_IMAGE"
+                and sub.context_id("example.com", path) == sub.context_id("example.com", "/sub/story/"),
+                f"subdirectory multisite upload {path}")
+    require(classify_manifest_asset(classify_target("GET", "/sub/wp-content/uploads/2026/09/a.jpg", ""),
+                                    "/sub/wp-content/uploads/2026/09/a.jpg", sub, "example.com")[0] == "NONMANIFEST_IMAGE",
+            "a subsite cannot borrow the main site's attachments")
+
+    with tempfile.TemporaryDirectory(prefix="wte-selftest-wp-") as folder:
+        config = Path(folder) / "wp-config.php"
+        config.write_text("<?php\ndefine('DB_NAME', 'wp');\ndefine('DB_USER', \"u\");\n"
+                          "define('DB_PASSWORD', 'p\\'a\"ss\\\\');\n", encoding="utf-8")
+        require(_read_wp_config(str(config))["DB_PASSWORD"] == 'p\'a"ss\\', "wp-config: PHP single-quoted escapes")
+        config.write_text("<?php\ndefine('DB_NAME', 'wp');\ndefine('DB_USER', 'u');\n"
+                          "define('DB_PASSWORD', \"pa$word\");\n", encoding="utf-8")
+        try:
+            _read_wp_config(str(config))
+            refused = False
+        except ValueError:
+            refused = True
+        require(refused, "wp-config: interpolated double-quoted value refused")
+
+    require(_address_set("test", "2001:DB8::1, ::ffff:192.0.2.5 [2001:db8:0:0::2]", warn=False)
+            == {"2001:db8::1", "192.0.2.5", "2001:db8::2"}, "address spellings normalised")
+
+
+def _self_test_threads(require) -> None:
+    """Parser threads share no cache, and importing the module never reads the config file."""
+    for function in (parse_apache_timestamp, _normal_site, _peer_address, classify_ua, classify_target):
+        require(not hasattr(function.__wrapped__, "cache_info"), f"{function.__name__}: one cache layer")
+    memos: list[int] = []
+
+    def worker() -> None:
+        _identity("https://example.com/")
+        memos.append(id(_IDENTITY_MEMO.memo))
+    _identity("https://example.com/")
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    require(memos and memos[0] != id(_IDENTITY_MEMO.memo), "each thread keeps its own identity memo")
+
+    with tempfile.TemporaryDirectory(prefix="wte-selftest-import-") as folder:
+        os.chmod(folder, 0o700)
+        conf = Path(folder) / "wte.conf"
+        conf.write_text("WTE_EVIDENCE_SECONDS=60\n", encoding="utf-8")
+        conf.chmod(0o600)
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); import wp_traffic_evidence as w; "
+                "before = w.EVIDENCE_SECONDS; w._load_config_file(sys.argv[2]); w.configure(); "
+                "print(before, w.EVIDENCE_SECONDS)")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("WTE_")}
+        env["WTE_CONFIG"] = str(conf)
+        run = subprocess.run([sys.executable, "-I", "-c", code, os.path.dirname(os.path.abspath(__file__)), str(conf)],
+                             capture_output=True, text=True, timeout=60, env=env, check=False)
+        require(run.stdout.split() == ["120", "60"], f"config file read by the command, not on import ({run.stderr.strip()})")
 
 
 def build_menu() -> str:
@@ -4188,6 +4392,8 @@ def menu() -> None:
 
 def main() -> int:
     global AS_OF
+    _load_config_file(os.environ.get("WTE_CONFIG", DEFAULT_CONFIG_FILE))
+    configure()
     parser = argparse.ArgumentParser(prog=PROGRAM, description=f"{PROGRAM} {RELEASE}: read-only web-log traffic and security analysis")
     def runtime_args(p, *, root=False):
         p.add_argument("--anchor", choices=["sliding", "calendar"], default=WINDOW_ANCHOR if root else argparse.SUPPRESS)
@@ -4269,11 +4475,11 @@ def cli() -> None:
         raise SystemExit(main())
     except KeyboardInterrupt:
         print(file=sys.stderr)
-        raise SystemExit(130)
+        raise SystemExit(130) from None
     except BrokenPipeError:
         with contextlib.suppress(OSError):
             sys.stdout.close()
-        raise SystemExit(0)
+        raise SystemExit(0) from None
 
 
 if __name__ == "__main__":

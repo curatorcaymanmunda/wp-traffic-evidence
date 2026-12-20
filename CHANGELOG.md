@@ -2,6 +2,29 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.0.1 — 2026-12-20
+
+### Fixed
+
+- "Logins accepted" counted every POST to `wp-login.php` answered with a redirect, including password-reset requests (`?action=lostpassword`), registrations and post passwords. Only sign-ins count now. The other actions are listed separately, and the count is no longer capped at 200.
+- Subdirectory multisites: a subsite's images requested under its own path (`/sub/wp-content/uploads/sites/2/...`) now match its media library.
+- Quoted log fields are read escape-aware. A client could use bare quotes in its Referer or User-Agent to change the status and size read for its own request in front-server logs written without HAProxy's `+E` flag. Such lines are now reported as unparsed, and the HAProxy example logs those fields with `+E`.
+- `WTE_FRONT_PEERS` and `WTE_LOCAL_PEERS` accept any spelling of an address, such as `2001:DB8::1` or `::ffff:10.20.1.1`. Before, a different spelling flagged every request from that front server as a bypass. Invalid entries are now reported.
+- `build-manifest` reads `\\` and `\'` in single-quoted `wp-config.php` values the way PHP does, and accepts the other quote character inside a value. Double-quoted values containing `$` or `\` are refused with a clear message.
+
+### Changed
+
+- Parser threads on free-threaded Python keep fully independent caches. A duplicated cache layer on request classification, and the standard library's process-wide URL cache, no longer sit between them. On 2 cores, 2 threads now read a 500,000-line log in 13.4 s against 19.9 s for one.
+- The config file is read when the command starts, not when the module is imported. Importing no longer changes the environment. The command behaves as before.
+- The report folder is created private (0700).
+- Examples: `option forwardfor` applies to both HAProxy frontends; the optional admin locks leave `wp-admin/admin-post.php` open, like `admin-ajax.php`, for front-end forms.
+- Repository: CI actions pinned to commit hashes with Dependabot updates, a lint job, Python 3.9 installed through uv, the version read from the script, author metadata. Self-test fixtures use documentation addresses.
+- Self-test: 78 checks.
+
+### Licence
+
+- Created by CuratorOfCaymanMunda, who dedicates the program to the public domain under CC0 1.0 Universal.
+
 ## 1.0.0 — 2026-12-20
 
 First public release.
@@ -44,4 +67,4 @@ First public release.
 
 ### Licence
 
-- Dedicated to the public domain by CuratorOfCaymanMunda under CC0 1.0 Universal: free for any use, no credit required.
+- Dedicated to the public domain under CC0 1.0 Universal: free for any use, no credit required.

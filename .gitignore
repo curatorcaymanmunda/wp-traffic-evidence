@@ -13,5 +13,7 @@ venv/
 traffic_*.txt
 *.json
 !examples/**/*.json
+!tests/**/*.json
+!.github/**/*.json
 wp-traffic-evidence-reports/
 wp-traffic-evidence.conf

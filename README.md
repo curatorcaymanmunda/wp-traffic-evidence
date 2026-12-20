@@ -1,7 +1,5 @@
 # wp-traffic-evidence
 
-A CaymanMunda project.
-
 Read-only traffic and security analysis for WordPress sites, straight from the web server's access logs.
 
 It answers two questions without JavaScript trackers, cookies or third-party services:
@@ -86,6 +84,7 @@ CustomLog /var/log/apache2/sites-access.log wte_host
 - **Last field, the connecting address.** Behind a reverse proxy this is the proxy. It enables the bypass check (see `WTE_FRONT_PEERS`).
 - **Per-vhost logs.** Without a host field, the site is taken from the file name: `example.com-access.log`, `example.com_access.log`, `example.com-ssl_access_log`... Use `WTE_SITE_ALIASES` when file labels are not host names.
 - **Mixed lines.** The format is recognised line by line, so old and new lines can share a file.
+- **Quotes inside fields.** Apache escapes them as `\"`. A line with an unescaped quote inside the request, referrer or user agent is reported as unparsed rather than guessed at, so a client cannot change how its own request is read.
 
 The program finds these files in `WTE_LOG_DIR` (default `/var/log/httpd`, else `/var/log/apache2`), including rotated copies:
 
@@ -133,7 +132,7 @@ The plumbing, all in [`examples/`](examples/):
 
 | Where | File | What it does |
 |---|---|---|
-| front server | [`haproxy/haproxy-logging.cfg`](examples/haproxy/haproxy-logging.cfg) | A log line per request in the origin's layout, plus `backend/server`, termination state and time; sent to the origin over syslog |
+| front server | [`haproxy/haproxy-logging.cfg`](examples/haproxy/haproxy-logging.cfg) | A log line per request in the origin's layout, plus `backend/server`, termination state and time; client fields escaped with `+E`; sent to the origin over syslog |
 | front server | [`rsyslog/front-forward-ssh-fail2ban.conf`](examples/rsyslog/front-forward-ssh-fail2ban.conf) | Forwards `sshd*` and `fail2ban*` messages (set fail2ban `logtarget = SYSLOG`) |
 | origin | [`rsyslog/origin-receive-front-servers.conf`](examples/rsyslog/origin-receive-front-servers.conf) | Writes `/var/log/edge/<name>-access.log` and `<name>-system.log` per front server |
 | origin | [`logrotate/wte-edge`](examples/logrotate/wte-edge) | Daily rotation of those files |
@@ -183,7 +182,8 @@ Global options:
 
 Settings are environment variables. They can also be put in `/etc/wp-traffic-evidence.conf` as `KEY=value` lines; another path can be given with `WTE_CONFIG`.
 
-- The environment wins over the file.
+- The environment wins over the file. The command reads the file when it starts; importing the module from Python does not.
+- Address lists (`WTE_FRONT_PEERS`, `WTE_LOCAL_PEERS`) accept any spelling of an IPv4 or IPv6 address. Entries that are not addresses are listed as warnings in the report.
 - Use a regular UTF-8 file owned by root or the effective user. The immediate parent directory must also have a trusted owner. Group and other write permissions are rejected, with an exception for directories with the sticky bit set.
 - The loader opens the parent directory and checks the file it actually reads. It refuses symbolic links for the file and its direct parent. Put comments on their own lines.
 
@@ -249,10 +249,15 @@ Security signals overlap this partition on purpose.
 
 **Accounting lines.** "Status accounting 10 / 10 OK" and the like check that nothing was lost or counted twice. A `MISMATCH` there is a bug: please report it.
 
+**Accepted logins.** A POST to `wp-login.php` answered with a redirect, with no other `action` in the URL. Password resets, registrations and post passwords also get a redirect; they are counted separately. An `action` sent in the form body does not appear in the log, so treat the list as leads to check, not proof.
+
 ## Speed
 
 - Rotated logs last written before the period are skipped.
-- Big files are cut into blocks and parsed by workers. On free-threaded Python (`python3.14t`) the workers are threads that also prepare each request's facts. On regular Python they are processes that parse only.
+- Big files are cut into blocks and handled by workers:
+  - On free-threaded Python (`python3.14t`) the workers are threads that parse each line and classify each request. Each thread keeps its own caches, so they never wait on each other.
+  - On regular Python they are processes that parse only. Sending classified requests back between processes costs about as much as it saves.
+  - The final tally runs on one thread, in file order, so every total is identical for any number of workers.
 - `.gz` files are piped through `igzip` or `pigz` when installed. A damaged file is still reported as partial.
 
 Results are identical with any number of workers; the self-test checks this. `--runtime-info` shows what was picked.
@@ -285,6 +290,8 @@ Results are identical with any number of workers; the self-test checks this. `--
 
 ## License
 
-To the extent possible under law, CuratorOfCaymanMunda has waived all copyright and related or neighboring rights to wp-traffic-evidence, under [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/). The full text is in [LICENSE](LICENSE).
+Created by **CuratorOfCaymanMunda**.
 
-You may use, copy, change, redistribute and sell it, alone or inside your own code, for any purpose, without asking and without giving credit. CC0 grants no patent or trademark rights, and the program comes with no warranty.
+Public domain: to the extent possible under law, CuratorOfCaymanMunda has waived all copyright and related or neighboring rights to wp-traffic-evidence under [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/). The full legal text is in [LICENSE](LICENSE).
+
+You may use, copy, change, redistribute and sell it, alone or inside your own code, for any purpose, without asking and without giving credit. Credit is welcome but not required. CC0 grants no patent or trademark rights, and the program comes with no warranty.

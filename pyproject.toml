@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wp-traffic-evidence"
-version = "1.0.0"
+dynamic = ["version"]
 description = "Read-only traffic and security analysis of WordPress access logs: bounded reading evidence, probes, logins, front-server refusals."
 readme = "README.md"
 license = "CC0-1.0"
 license-files = ["LICENSE"]
-authors = [{ name = "CaymanMunda" }]
+authors = [{ name = "CuratorOfCaymanMunda" }]
 requires-python = ">=3.9"
 keywords = ["wordpress", "apache", "haproxy", "access-log", "log-analysis", "security", "fail2ban"]
 classifiers = [
@@ -29,12 +29,23 @@ dependencies = []
 [project.optional-dependencies]
 geoip = ["geoip2"]
 
+[project.urls]
+Source = "https://github.com/curatorcaymanmunda/wp-traffic-evidence"
+Issues = "https://github.com/curatorcaymanmunda/wp-traffic-evidence/issues"
+Changelog = "https://github.com/curatorcaymanmunda/wp-traffic-evidence/blob/main/CHANGELOG.md"
+
 [project.scripts]
 wp-traffic-evidence = "wp_traffic_evidence:cli"
 
 [tool.setuptools]
 py-modules = ["wp_traffic_evidence"]
 
-[project.urls]
-Repository = "https://github.com/curatorcaymanmunda/wp-traffic-evidence"
-Changelog = "https://github.com/curatorcaymanmunda/wp-traffic-evidence/blob/main/CHANGELOG.md"
+[tool.setuptools.dynamic]
+# One version number: RELEASE in the script.
+version = { attr = "wp_traffic_evidence.RELEASE" }
+
+[tool.ruff]
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "B"]
