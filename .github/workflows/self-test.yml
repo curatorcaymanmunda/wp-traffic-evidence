@@ -17,8 +17,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
+        if: matrix.python != '3.9'
         with:
           python-version: ${{ matrix.python }}
+      # actions/setup-python no longer ships 3.9 for current Ubuntu runners.
+      - uses: astral-sh/setup-uv@v6
+        if: matrix.python == '3.9'
+      - name: Python 3.9 through uv
+        if: matrix.python == '3.9'
+        run: |
+          uv venv --seed --python 3.9 "$RUNNER_TEMP/py39"
+          echo "$RUNNER_TEMP/py39/bin" >> "$GITHUB_PATH"
       - name: Install igzip and pigz (exercises the external .gz readers)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends isal pigz
       - name: Compile
