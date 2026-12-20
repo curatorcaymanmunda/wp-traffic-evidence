@@ -1,0 +1,4 @@
+# Files for the source package (sdist) beyond the module, README, LICENSE and pyproject.toml.
+include CHANGELOG.md SECURITY.md
+recursive-include examples *
+global-exclude __pycache__ *.py[cod]

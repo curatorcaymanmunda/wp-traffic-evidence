@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the wp-traffic-evidence daily report
+
+[Timer]
+OnCalendar=*-*-* 00:25:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

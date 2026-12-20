@@ -1,0 +1,80 @@
+# /etc/wp-traffic-evidence.conf  (another path: WTE_CONFIG=/path/to/file)
+# KEY=value lines; only WTE_* keys are read. A variable already set in the
+# environment wins over this file. It is ignored unless it is owned by root (or
+# the user running the program), not writable by group or others (chmod 600 or
+# 644), and in a trusted folder. Use a regular file. The file and its direct
+# parent must not be symlinks. Put comments on separate lines.
+
+# --- Where things are --------------------------------------------------------
+# Origin (Apache) access logs. Default: /var/log/httpd if it exists, else /var/log/apache2.
+#WTE_LOG_DIR=/var/log/apache2
+# Front servers' logs written by rsyslog (examples/rsyslog/). Leave as is if you have none.
+#WTE_EDGE_LOG_DIR=/var/log/edge
+# Saved text reports (mode 0600). The CLI defaults to ~/wp-traffic-evidence-reports.
+# The example systemd unit overrides this setting with the path below.
+#WTE_OUTPUT_DIR=/var/lib/wp-traffic-evidence/reports
+# Media-library manifest and cloud netblock snapshot.
+#WTE_CACHE_DIR=/var/cache/wp-traffic-evidence
+# WordPress roots for build-manifest; colon-separated, globs allowed.
+#WTE_DOCROOTS=/var/www/html:/var/www/*/public_html
+
+# --- Your own machines -------------------------------------------------------
+# Your servers, tunnels and monitoring: reported as INTERNAL, never as readers.
+# Comma-separated CIDRs. Replaces the default (127.0.0.0/8,::1/128), so keep those.
+#WTE_INTERNAL_CIDRS=127.0.0.0/8,::1/128,10.20.0.0/16,198.51.100.25/32
+# Caching proxies or CDN ranges in front of the origin.
+#WTE_CACHE_CIDRS=
+# Addresses your front servers connect to the origin from (Apache %{c}a).
+# Set it to get the "reached the origin without going through the front servers" check.
+#WTE_FRONT_PEERS=10.20.1.1,10.20.2.1
+# This machine's own addresses, labelled "this machine" in the bypass check.
+# Default: found with `hostname -I`. Set it when running the systemd unit in
+# examples/, which has no network and so cannot see them.
+#WTE_LOCAL_PEERS=192.0.2.5,10.20.1.2,10.20.2.2
+# HAProxy frontend names (a 503 "<frontend>/<NOSRV>" is a refusal, not an outage).
+#WTE_EDGE_FRONTENDS=http_in,https_in
+# Domains you own, so that links between them are not counted as outside referrers.
+#WTE_PORTFOLIO_DOMAINS=example.com,example.org
+
+# --- Sites -------------------------------------------------------------------
+# Map log labels to host names, even without a manifest. Use JSON or a JSON file path.
+# For example, blog-access.log has label blog. An alias alone cannot verify an image.
+#WTE_SITE_ALIASES={"blog": "blog.example.com", "shop": "shop.example.org"}
+# Images every page loads (logo, icons), relative to the uploads folder:
+# these do not count as evidence that a page was read.
+#WTE_CHROME_ASSETS=2026/01/logo.webp,2026/01/icon.png
+# If your shared log's first field once held %v (ServerName) instead of the
+# requested Host, the moment you switched (ISO 8601, UTC). Older lines are then
+# reported under the pseudo-site "pre-host-field".
+#WTE_HOST_FIELD_SINCE=2026-01-31T14:40:00Z
+
+# --- Bans --------------------------------------------------------------------
+# A local fail2ban jail whose current bans to show (runs fail2ban-client, read-only).
+#WTE_FAIL2BAN_JAIL=sshd
+# Extra ban logs with fail2ban-style "[jail] Ban 1.2.3.4" lines; colon-separated, globs allowed.
+#WTE_BAN_LOG=/var/log/fail2ban.log
+# Time zone of ban-log timestamps that carry no offset.
+#WTE_BAN_TIMEZONE=UTC
+
+# --- Optional lookups --------------------------------------------------------
+# MaxMind database (needs the geoip2 Python package) or a geoiplookup binary.
+#WTE_GEOIP_DB=/usr/share/GeoIP/GeoLite2-Country.mmdb
+#WTE_GEOIP_CMD=/usr/bin/geoiplookup
+
+# --- Evidence rules ----------------------------------------------------------
+# Seconds an image may follow its page and still count with it.
+#WTE_EVIDENCE_SECONDS=120
+# Seconds around a page in which probe activity from the same client marks it.
+#WTE_PROBE_CONTEXT_SECONDS=300
+# Distinct addresses sharing one fingerprint before they are reported as a fleet.
+#WTE_FLEET_MIN_NODES=3
+# sliding: periods end now; calendar: periods end at the last UTC midnight.
+#WTE_WINDOW_ANCHOR=sliding
+
+# --- Speed -------------------------------------------------------------------
+# Parsing workers; default CPUs-1, at most 6. 1 = no workers.
+#WTE_WORKERS=4
+# auto: threads on free-threaded Python (python3.14t), processes otherwise.
+#WTE_PARALLEL=auto
+# .gz reader: auto (igzip, then pigz, then Python), igzip, pigz or python.
+#WTE_GZIP_TOOL=auto

@@ -1,0 +1,40 @@
+name: self-test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.11", "3.13", "3.14", "3.14t"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install igzip and pigz (exercises the external .gz readers)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends isal pigz
+      - name: Compile
+        run: python -I -m py_compile wp_traffic_evidence.py
+      - name: Self-test
+        run: python -I wp_traffic_evidence.py self-test
+      - name: Verify timer and report privacy
+        run: |
+          unit=examples/systemd/wp-traffic-evidence-report
+          systemd-analyze verify --man=no "$unit.service" "$unit.timer"
+          test "$(grep '^StandardOutput=' "$unit.service")" = 'StandardOutput=null'
+          test "$(grep '^StandardError=' "$unit.service")" = 'StandardError=journal'
+      - name: Runtime info
+        run: python -I wp_traffic_evidence.py --runtime-info
+      - name: Package builds and installs
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install .
+          wp-traffic-evidence --version

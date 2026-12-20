@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wp-traffic-evidence"
+version = "1.0.0"
+description = "Read-only traffic and security analysis of WordPress access logs: bounded reading evidence, probes, logins, front-server refusals."
+readme = "README.md"
+license = "CC0-1.0"
+license-files = ["LICENSE"]
+authors = [{ name = "CaymanMunda" }]
+requires-python = ">=3.9"
+keywords = ["wordpress", "apache", "haproxy", "access-log", "log-analysis", "security", "fail2ban"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: Free Threading :: 2 - Beta",
+    "Topic :: Internet :: Log Analysis",
+    "Topic :: Security",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = []
+
+[project.optional-dependencies]
+geoip = ["geoip2"]
+
+[project.scripts]
+wp-traffic-evidence = "wp_traffic_evidence:cli"
+
+[tool.setuptools]
+py-modules = ["wp_traffic_evidence"]
+
+[project.urls]
+Repository = "https://github.com/curatorcaymanmunda/wp-traffic-evidence"
+Changelog = "https://github.com/curatorcaymanmunda/wp-traffic-evidence/blob/main/CHANGELOG.md"

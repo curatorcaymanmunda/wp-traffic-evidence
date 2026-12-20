@@ -1,0 +1,59 @@
+# Daily report, saved in /var/lib/wp-traffic-evidence/reports.
+# Install with the .timer next to it in /etc/systemd/system/, then:
+#   systemctl daemon-reload && systemctl enable --now wp-traffic-evidence-report.timer
+#
+# The report only reads logs and writes two folders, so the unit is locked down:
+# the whole file system is read-only except the report and cache folders, and
+# it has no network. If you move WTE_CACHE_DIR in the config file, change
+# ReadWritePaths= to match. Check with: systemd-analyze security wp-traffic-evidence-report
+#
+# PrivateNetwork=yes hides this machine's own addresses from the program, so set
+# WTE_LOCAL_PEERS in the config file if the bypass section should label them.
+# update-netblocks and build-manifest need the network: run those outside this unit.
+[Unit]
+Description=wp-traffic-evidence daily report
+After=local-fs.target
+
+[Service]
+Type=oneshot
+# Free-threaded Python is faster if installed: /usr/bin/python3.14t -I ...
+ExecStart=/usr/bin/python3 -I /usr/local/bin/wp-traffic-evidence report 24h
+# Keep the full report in its private file. Send diagnostics to the journal.
+StandardOutput=null
+StandardError=journal
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+
+# Writes only its reports and cache. WTE_OUTPUT_DIR is set here because the
+# environment wins over /etc/wp-traffic-evidence.conf and ProtectHome=yes hides
+# the default ~/wp-traffic-evidence-reports.
+Environment=WTE_OUTPUT_DIR=/var/lib/wp-traffic-evidence/reports
+StateDirectory=wp-traffic-evidence/reports
+StateDirectoryMode=0700
+CacheDirectory=wp-traffic-evidence
+CacheDirectoryMode=0700
+ProtectSystem=strict
+ReadWritePaths=/var/lib/wp-traffic-evidence /var/cache/wp-traffic-evidence
+ProtectHome=yes
+PrivateTmp=yes
+
+# No network, no privilege gain, no kernel or device access.
+PrivateNetwork=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE
+# fail2ban-client (WTE_FAIL2BAN_JAIL) talks over a Unix socket, which stays allowed.
+RestrictAddressFamilies=AF_UNIX

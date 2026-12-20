@@ -1,0 +1,14 @@
+# /etc/logrotate.d/wte-edge on the origin: rotate the front servers' logs daily.
+# The analyzer reads the rotated and compressed copies too.
+/var/log/edge/*.log {
+    daily
+    rotate 30
+    compress
+    delaycompress
+    missingok
+    notifempty
+    sharedscripts
+    postrotate
+        /usr/bin/systemctl kill -s HUP rsyslog.service >/dev/null 2>&1 || true
+    endscript
+}

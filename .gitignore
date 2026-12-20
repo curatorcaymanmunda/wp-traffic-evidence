@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Never commit real logs, reports or snapshots: they hold visitors' addresses.
+*.log
+*.log.*
+*.gz
+traffic_*.txt
+*.json
+!examples/**/*.json
+wp-traffic-evidence-reports/
+wp-traffic-evidence.conf
