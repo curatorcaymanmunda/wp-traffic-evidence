@@ -2,6 +2,27 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.1.0 — 2026-12-21
+
+### Fixed
+
+- `custom` periods that end today no longer fail. The end is clamped to the current time (or `--as-of`), so `custom 15/Dec/2026 21/Dec/2026` runs on the 21st.
+- Outside referrers: only a site you own, or a subdomain of it, counts as internal. Look-alike hosts under another ending (`example.net` or `example.co.uk` for `example.com`) were treated as your own and hidden; they now show as outside referrers.
+- `wp-admin/admin-ajax.php` is always `ADMIN`, never `AUXILIARY`.
+- Ban marks match an address however it is spelled in the log (for example a long-form IPv6 address).
+- `build-manifest` leaves archived and spam sub-sites out of a multisite manifest.
+- `.lzma` logs count as compressed when the parallel workers are sized.
+
+### Changed
+
+- `update-netblocks` fetches the Azure list more reliably. It tries `WTE_AZURE_SERVICE_TAGS` first (an https URL or a file you downloaded), then the weekly `ServiceTags_Public_YYYYMMDD.json` files of the last 35 days in Microsoft's download folder, and reads the download page only if both find nothing.
+- A successful `HEAD` for a page (uptime monitors, link checkers) has its own disposition, `HEAD_CHECK`.
+- Source lists mark an address `[CURRENTLY BANNED]` or `[BAN EVENT]` when fail2ban data covers it, with a legend in the report.
+- Undated lines are placed in a period by the dated line next to them in the same file. The report counts lines placed in this period, lines in every scanned file, and lines that could not be placed; the warning appears only where it applies.
+- When country lookups stop at the `geoiplookup` call budget, the report says how many addresses were not looked up, and shows them as "not looked up".
+- Removed the unused `run_verify` and `run_fleets` wrappers. The `verify` and `fleets` commands work as before.
+- Self-test: 96 checks.
+
 ## 1.0.1 — 2026-12-20
 
 ### Fixed

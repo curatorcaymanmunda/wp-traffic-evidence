@@ -212,6 +212,7 @@ See [`examples/wp-traffic-evidence.conf.example`](examples/wp-traffic-evidence.c
 | `WTE_BAN_LOG` | none | Extra fail2ban-style ban logs (colon-separated, globs) |
 | `WTE_BAN_TIMEZONE` | `UTC` | Zone for ban timestamps without an offset |
 | `WTE_GEOIP_DB`, `WTE_GEOIP_CMD` | none, `geoiplookup` if installed | Country lookups |
+| `WTE_AZURE_SERVICE_TAGS` | none | Azure Service Tags file for `update-netblocks`: an https URL or a downloaded file |
 | `WTE_EVIDENCE_SECONDS` | `120` | How long after a page an image still counts with it |
 | `WTE_PROBE_CONTEXT_SECONDS` | `300` | Probe activity this close to a page marks it |
 | `WTE_FLEET_MIN_NODES` | `3` | Addresses sharing a fingerprint before it is a fleet |

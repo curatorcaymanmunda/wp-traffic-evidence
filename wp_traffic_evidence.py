@@ -70,7 +70,7 @@ from urllib.parse import parse_qs, unquote, unquote_plus, urlsplit
 PROGRAM = "wp-traffic-evidence"
 __author__ = "CuratorOfCaymanMunda"
 VERSION = 1
-RELEASE = "1.0.1"
+RELEASE = "1.1.0"
 DEFAULT_CONFIG_FILE = "/etc/wp-traffic-evidence.conf"
 CONFIG_WARNINGS: list[str] = []
 
@@ -506,7 +506,7 @@ PERIOD_SPECS = {
 def parse_dmy(value: str) -> date:
     return datetime.strptime(value.strip(), "%d/%b/%Y").date()
 
-def custom_window(start_text: str, end_text: str) -> TimeWindow:
+def custom_window(start_text: str, end_text: str, now: Optional[datetime] = None) -> TimeWindow:
     start_date = parse_dmy(start_text)
     end_date = parse_dmy(end_text)
     if end_date < start_date:
@@ -515,6 +515,15 @@ def custom_window(start_text: str, end_text: str) -> TimeWindow:
     # The supplied end date is inclusive for command-line compatibility.
     end = datetime.combine(end_date + timedelta(days=1), dt_time.min,
                            tzinfo=timezone.utc)
+    # An end date of today (or of the --as-of day) would otherwise run to the coming
+    # midnight, past the cutoff that analyze_windows enforces: stop at the cutoff instead.
+    cutoff = now or AS_OF or utc_now()
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.replace(tzinfo=timezone.utc)
+    cutoff = cutoff.astimezone(timezone.utc)
+    if start >= cutoff:
+        raise ValueError("start date is not before the as-of/snapshot cutoff")
+    end = min(end, cutoff)
     return TimeWindow(
         "custom",
         f"Custom: {start_text} - {end_text}",
@@ -635,10 +644,12 @@ ADMIN_PATH_PATTERN = re.compile(
     re.I,
 )
 
+# wp-admin/admin-ajax.php is deliberately absent: classify_target tests the admin
+# paths first, so anything under wp-admin/ is ADMIN and can never be AUXILIARY.
 AUXILIARY_PATH_PATTERN = re.compile(
     r"(?:^|/)(?:robots\.txt|favicon\.ico|sitemap(?:_index)?\.xml)$|"
     r"^/(?:\.well-known(?:/|$)|feed(?:/|$)|rss(?:/|$)|atom(?:/|$)|"
-    r"wp-json(?:/|$)|oembed(?:/|$)|embed(?:/|$)|wp-admin/admin-ajax\.php)",
+    r"wp-json(?:/|$)|oembed(?:/|$)|embed(?:/|$))",
     re.I,
 )
 
@@ -1074,11 +1085,10 @@ def is_external_referrer(referer: str, owned_domains: set[str]) -> bool:
     host = host_from_value(value)
     if not host:
         return False
-    if any(host == owned or host.endswith("." + owned) for owned in owned_domains):
-        return False
-    # Twin domains (example.net for example.com) are treated as the same owner.
-    name = host.rsplit(".", 1)[0]
-    return not any("." not in name and name == owned.rsplit(".", 1)[0] for owned in owned_domains)
+    # Only an owned hostname or one of its subdomains is internal. A host that merely
+    # shares the name under another ending (example.net for example.com) is someone
+    # else's site and counts as an outside referrer.
+    return not any(host == owned or host.endswith("." + owned) for owned in owned_domains)
 
 def extract_ip_tokens(line: str) -> list[str]:
     tokens = re.findall(r"[0-9A-Fa-f:.]{3,}", line)
@@ -1132,9 +1142,11 @@ def login_action(target: str) -> str:
 
 
 def ban_tag(ip: str, bans: BanData) -> str:
-    if bans.current is not None and ip in bans.current:
+    """Suffix for an address in a report's source list (see BAN_TAG_LEGEND)."""
+    key = _valid_ip(ip) or ip  # ban data holds the canonical spelling of each address
+    if bans.current is not None and key in bans.current:
         return " [CURRENTLY BANNED]"
-    if ip in bans.events_in_window:
+    if key in bans.events_in_window:
         return " [BAN EVENT]"
     return ""
 
@@ -1184,6 +1196,7 @@ DISPOSITIONS = (
     "AUXILIARY",
     "ASSET",
     "PAGE_CANDIDATE",
+    "HEAD_CHECK",
     "OTHER",
 )
 
@@ -1972,7 +1985,9 @@ class Analysis:
     file_errors: dict[str, str] = field(default_factory=dict)
     input_inventory: list[dict] = field(default_factory=list)
     in_window_unparsed: int = 0
-    undated_lines_seen: int = 0
+    undated_lines_seen: int = 0      # every scanned file, whatever the period
+    undated_lines_near: int = 0      # placed in this window by the dated line next to them
+    undated_lines_unplaced: int = 0  # no dated line in the same block of their file
     status: Counter[int] = field(default_factory=Counter)
     status_missing: int = 0
     disposition: Counter[str] = field(default_factory=Counter)
@@ -2252,6 +2267,9 @@ def process_record(a: Analysis, record: LogRecord, lookups: ManifestLookups,
         disposition = "ASSET"
     elif record.status in (200, 304) and record.method == "GET" and flags.kind == "PAGE":
         disposition = "PAGE_CANDIDATE"
+    elif record.status in (200, 304) and record.method == "HEAD" and flags.kind == "PAGE":
+        # Uptime monitors and link checkers: the page was asked about, not fetched.
+        disposition = "HEAD_CHECK"
     else:
         disposition = "OTHER"
     a.disposition[disposition] += 1
@@ -2452,14 +2470,25 @@ def _scan_lines(lines: list[str], first_number: int, domain: str, logfile: str, 
     timestamps = tools.timestamp if tools else None
     sites = tools.site if tools else None
     peers = tools.peer if tools else None
+    last_stamp: Optional[datetime] = None
+    waiting: list[int] = []  # undated lines ahead of the block's first dated line
     for offset, raw in enumerate(lines):
         if not raw.strip():
             continue
         envelope, err = extract_envelope(raw, timestamp_parser=timestamps)
         if envelope is None:
-            kept.append((first_number + offset, None, None, err, raw, None))
+            # An undated line has no period of its own. Logs are written in time order, so
+            # the dated line next to it (the one before, else the one after) places it.
+            if last_stamp is None:
+                waiting.append(len(kept))
+            kept.append((first_number + offset, None, None, err, raw, None, last_stamp))
             continue
         stamp = envelope.timestamp
+        if waiting:
+            for index in waiting:
+                kept[index] = kept[index][:6] + (stamp,)
+            waiting.clear()
+        last_stamp = stamp
         if not (context_start <= stamp < context_end) and not any(w.contains(stamp) for w in windows):
             continue
         record, err = parse_record(envelope, domain, logfile, source, site_normaliser=sites, peer_parser=peers)
@@ -2467,7 +2496,7 @@ def _scan_lines(lines: list[str], first_number: int, domain: str, logfile: str, 
         if record is not None and tools is not None and _needs_facts(record):
             facts = prepare_record(record, facts_ctx[0], tools.networks, facts_ctx[1], first_number + offset,
                                    ua_classifier=tools.ua, target_classifier=tools.target)
-        kept.append((first_number + offset, stamp, record, err, raw if record is None else "", facts))
+        kept.append((first_number + offset, stamp, record, err, raw if record is None else "", facts, None))
     return kept
 
 
@@ -2539,6 +2568,7 @@ def analyze_windows(windows: Iterable[TimeWindow], lookups: ManifestLookups,
     context_end = min(cutoff, max(w.end for w in window_list) + timedelta(seconds=guard))
     events: list[EvidenceEvent] = []
     undated = 0
+    unplaced = 0
     undated_samples = []
     errors: dict[str, str] = {}
     inventory: list[dict] = []
@@ -2556,10 +2586,17 @@ def analyze_windows(windows: Iterable[TimeWindow], lookups: ManifestLookups,
     started = perf_counter()
 
     def handle(logfile: str, source: str, line_number: int, stamp: Optional[datetime],
-               record: Optional[LogRecord], err: str, raw: str, facts: Optional[RecordFacts]) -> None:
-        nonlocal undated
+               record: Optional[LogRecord], err: str, raw: str, facts: Optional[RecordFacts],
+               near: Optional[datetime] = None) -> None:
+        nonlocal undated, unplaced
         if stamp is None:
             undated += 1
+            if near is None:
+                unplaced += 1
+            else:
+                for a in analyses.values():
+                    if a.window.contains(near):
+                        a.undated_lines_near += 1
             if len(undated_samples) < sample_cap:
                 undated_samples.append((logfile, err, safe_text(raw, 500)))
             return
@@ -2617,7 +2654,7 @@ def analyze_windows(windows: Iterable[TimeWindow], lookups: ManifestLookups,
                     item["read_status"] = "skipped-older-than-period"
                     inventory.append(item)
                     continue
-                compressed = logfile.endswith((".gz", ".bz2", ".xz"))
+                compressed = logfile.lower().endswith((".gz", ".bz2", ".xz", ".lzma"))
                 tail = (domain, logfile, source, window_list, context_start, context_end)
                 parallel = (WORKERS > 1 and not pool_failed
                             and st.st_size * (8 if compressed else 1) >= PARALLEL_MIN_BYTES)
@@ -2639,8 +2676,8 @@ def analyze_windows(windows: Iterable[TimeWindow], lookups: ManifestLookups,
                               else (_scan_lines(block, first, *tail)
                                     for first, block in _line_blocks(handle_in, counter=lines_read)))
                     for kept in blocks:
-                        for line_number, stamp, record, err, raw, facts in kept:
-                            handle(logfile, source, line_number, stamp, record, err, raw, facts)
+                        for line_number, stamp, record, err, raw, facts, near in kept:
+                            handle(logfile, source, line_number, stamp, record, err, raw, facts, near)
                 complete += 1
                 item["read_status"] = "complete"
                 end_stat = os.stat(logfile)
@@ -2671,6 +2708,7 @@ def analyze_windows(windows: Iterable[TimeWindow], lookups: ManifestLookups,
         a.file_errors = dict(errors)
         a.input_inventory = inventory
         a.undated_lines_seen = undated
+        a.undated_lines_unplaced = unplaced
         a.context_cutoff = cutoff
         a.page_evidence = [p for p in classified if a.window.contains(p.event.stamp)]
         a.evidence_ready = True
@@ -2694,8 +2732,9 @@ def analyze_windows(windows: Iterable[TimeWindow], lookups: ManifestLookups,
             a.warnings.append("INPUT INCOMPLETE: failed/partial files can change evidence classification and totals.")
         if any(i.get("changed_during_scan") for i in inventory):
             a.warnings.append("Some logs changed during scanning. Use immutable log copies for exact replay.")
-        if a.in_window_unparsed or undated:
-            a.warnings.append("Unparsed/undated input exists; missing request context can affect the evidence labels.")
+        if a.in_window_unparsed or a.undated_lines_near or unplaced:
+            a.warnings.append("Unparsed/undated input exists in or next to this period; "
+                              "missing request context can affect the evidence labels.")
         if len(a.page_evidence) != a.browser_page_requests:
             a.warnings.append("EVIDENCE ACCOUNTING MISMATCH: inspect input and evidence limits.")
     return ScanResult(analyses, files, undated, undated_samples)
@@ -2907,10 +2946,22 @@ GEO_CACHE: dict[str, str] = {}
 _GEOIP_READER = None
 _GEOIP_READER_TRIED = False
 _GEOIP_COMMAND_CALLS = 0
+_GEOIP_SKIPPED = 0  # addresses not looked up because the command budget was already spent
+GEOIP_SKIPPED_LABEL = "not looked up"
+
+
+def geoip_coverage_notes() -> list[str]:
+    """Say so when country lookups stopped at the command budget. Read after the lookups."""
+    if not _GEOIP_SKIPPED:
+        return []
+    return [f"Country lookup: {os.path.basename(GEOIP_CMD) or 'the GeoIP command'} is limited to "
+            f"{GEOIP_COMMAND_BUDGET} calls per run; {_GEOIP_SKIPPED:,} further addresses were not looked up "
+            f"and are shown as '{GEOIP_SKIPPED_LABEL}'. Set WTE_GEOIP_DB (a country .mmdb file, read with "
+            "the geoip2 module) to look up every address."]
 
 
 def geoip(ip: str) -> str:
-    global _GEOIP_READER, _GEOIP_READER_TRIED, _GEOIP_COMMAND_CALLS
+    global _GEOIP_READER, _GEOIP_READER_TRIED, _GEOIP_COMMAND_CALLS, _GEOIP_SKIPPED
     if ip in GEO_CACHE:
         return GEO_CACHE[ip]
     if not _GEOIP_READER_TRIED:
@@ -2927,14 +2978,19 @@ def geoip(ip: str) -> str:
             country = _GEOIP_READER.country(ip).country.iso_code or "Unknown"
         except Exception:
             country = "Unknown"
-    elif _GEOIP_COMMAND_CALLS < GEOIP_COMMAND_BUDGET and os.access(GEOIP_CMD, os.X_OK):
-        _GEOIP_COMMAND_CALLS += 1
-        try:
-            run = subprocess.run([GEOIP_CMD, ip], capture_output=True, text=True, timeout=2, check=False)
-            match = re.search(r":\s*([A-Z]{2})(?:,|\s|$)", run.stdout)
-            country = match.group(1) if run.returncode == 0 and match else "Unknown"
-        except (OSError, subprocess.SubprocessError):
-            country = "Unknown"
+    elif os.access(GEOIP_CMD, os.X_OK):
+        if _GEOIP_COMMAND_CALLS >= GEOIP_COMMAND_BUDGET:
+            # One process per address is slow; past the budget the gap is counted and reported.
+            _GEOIP_SKIPPED += 1
+            country = GEOIP_SKIPPED_LABEL
+        else:
+            _GEOIP_COMMAND_CALLS += 1
+            try:
+                run = subprocess.run([GEOIP_CMD, ip], capture_output=True, text=True, timeout=2, check=False)
+                match = re.search(r":\s*([A-Z]{2})(?:,|\s|$)", run.stdout)
+                country = match.group(1) if run.returncode == 0 and match else "Unknown"
+            except (OSError, subprocess.SubprocessError):
+                country = "Unknown"
     GEO_CACHE[ip] = country
     return country
 
@@ -3064,16 +3120,77 @@ def _http_bytes(url: str, timeout: int = 30, maximum: int = 32*1024*1024) -> byt
 
 
 def _http_json(url: str, timeout: int = 30) -> dict:
-    if "microsoft.com/en-us/download/details.aspx" in url:
-        page = html.unescape(_http_bytes(url, timeout).decode("utf-8", "replace")).replace("\\/", "/")
-        urls = re.findall(r'https://download\.microsoft\.com/download/[^\s"<>\\]+?ServiceTags_Public_\d+\.json', page, re.I)
-        if not urls:
-            raise ValueError("official Microsoft page exposed no ServiceTags_Public JSON link; old Azure rules retained")
-        url = max(urls, key=lambda u: re.search(r"_(\d+)\.json", u).group(1))
     payload = json.loads(_http_bytes(url, timeout).decode("utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("provider response is not a JSON object")
     return payload
+
+
+# Microsoft publishes no fixed "latest" URL for the Azure list. The weekly files
+# (ServiceTags_Public_YYYYMMDD.json) have stayed in one download.microsoft.com folder
+# since 2018, so update-netblocks asks that folder for recent dates first and reads the
+# download page only if that finds nothing. WTE_AZURE_SERVICE_TAGS (an https URL or a
+# local file you downloaded) skips both.
+AZURE_SERVICE_TAGS_PAGE = "https://www.microsoft.com/en-us/download/details.aspx?id=56519"
+AZURE_SERVICE_TAGS_FOLDER = "https://download.microsoft.com/download/7/1/d/71d86715-5596-4529-9b13-da13a5de5b63/"
+AZURE_PROBE_DAYS = 35  # files appear weekly; five weeks tolerates a few skipped releases
+
+
+def _azure_service_tags(raw: bytes) -> dict:
+    """Parse and sanity-check a Service Tags file; raise ValueError if it is not one."""
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, dict) or not isinstance(payload.get("values"), list) or not payload["values"]:
+        raise ValueError("not an Azure Service Tags file (no 'values' list)")
+    cloud = payload.get("cloud")
+    if cloud is not None and str(cloud).lower() != "public":
+        raise ValueError(f"Service Tags file is for cloud {cloud!r}, not Public")
+    return payload
+
+
+def _fetch_azure(timeout: int = 30, today: Optional[date] = None) -> tuple[dict, str]:
+    """Return (Service Tags payload, URL or path it came from), or raise ValueError naming every attempt."""
+    override = os.environ.get("WTE_AZURE_SERVICE_TAGS", "").strip()
+    if override:
+        try:
+            raw = (_http_bytes(override, timeout) if override.startswith("https://")
+                   else Path(override).expanduser().read_bytes())
+            return _azure_service_tags(raw), override
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"WTE_AZURE_SERVICE_TAGS={override!r} is unusable: {exc}; old Azure rules retained") from exc
+    attempts: list[str] = []
+    day = today or utc_now().date()
+    for back in range(AZURE_PROBE_DAYS + 1):
+        url = f"{AZURE_SERVICE_TAGS_FOLDER}ServiceTags_Public_{(day - timedelta(days=back)):%Y%m%d}.json"
+        try:
+            raw = _http_bytes(url, timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue  # no release that day
+            attempts.append(f"direct download answered HTTP {exc.code} ({url})")
+            break
+        except (OSError, ValueError) as exc:  # network down, timeout, redirect off HTTPS: stop probing
+            attempts.append(f"direct download failed: {getattr(exc, 'reason', exc)}")
+            break
+        try:
+            return _azure_service_tags(raw), url
+        except ValueError as exc:
+            attempts.append(f"direct download returned an unusable file ({url}): {exc}")
+            break
+    else:
+        attempts.append(f"no ServiceTags_Public file dated in the last {AZURE_PROBE_DAYS} days in Microsoft's download folder")
+    try:
+        page = html.unescape(_http_bytes(AZURE_SERVICE_TAGS_PAGE, timeout).decode("utf-8", "replace"))
+        page = page.replace("\\/", "/").replace("\\u002f", "/").replace("\\u002F", "/")
+        links = re.findall(r'https://download\.microsoft\.com/download/[^\s"\'<>\\]+?ServiceTags_Public_\d{8}\.json', page, re.I)
+        if not links:
+            raise ValueError("the page shows no ServiceTags_Public JSON link (its layout may have changed)")
+        url = max(links, key=lambda u: re.search(r"_(\d{8})\.json", u, re.I).group(1))
+        return _azure_service_tags(_http_bytes(url, timeout)), url
+    except (OSError, ValueError) as exc:
+        attempts.append(f"download page fallback failed: {getattr(exc, 'reason', exc)}")
+    raise ValueError("could not fetch the Azure IP list; old Azure rules retained. Tried: " + "; ".join(attempts)
+                     + f". To fix by hand, download the JSON from {AZURE_SERVICE_TAGS_PAGE}, set "
+                     "WTE_AZURE_SERVICE_TAGS to the saved file's path and rerun update-netblocks.")
 
 
 def _managed_source(row: dict, legacy_generated: bool) -> str:
@@ -3116,7 +3233,10 @@ def run_update_netblocks(output: str = "") -> bool:
     states = dict(prior_states) if isinstance(prior_states, dict) else {}
     for label, url in CLOUD_PREFIX_SOURCES:
         try:
-            payload = _http_json(url)
+            if label == "Microsoft Azure":
+                payload, url = _fetch_azure()
+            else:
+                payload = _http_json(url)
             if label == "AWS":
                 rows = _prefixes_aws(payload)
             elif label.startswith("Google"):
@@ -3299,7 +3419,7 @@ def run_build_manifest(docroots: list[str]) -> bool:
                 raise ValueError(error)
             records = []
             if tables:
-                rows, error = mysql_query(creds, f"SELECT blog_id, domain, path FROM {prefix}blogs WHERE deleted = 0 ORDER BY blog_id")
+                rows, error = mysql_query(creds, f"SELECT blog_id, domain, path FROM {prefix}blogs WHERE deleted = 0 AND archived = '0' AND spam = '0' ORDER BY blog_id")
                 if error:
                     raise ValueError(error)
                 if not rows:
@@ -3362,8 +3482,19 @@ def evidence_counts(a: Analysis) -> Counter[str]:
     return Counter(p.bucket for p in a.page_evidence)
 
 
-def _top(counter: Counter, limit: int = 12) -> list[str]:
-    return [f"  {count:>10,}  {safe_text(str(key), 150)}" for key, count in counter.most_common(limit)] or ["  None observed"]
+def _top(counter: Counter, limit: int = 12, tag=None) -> list[str]:
+    """Top rows of a counter. `tag` may add a suffix to each key (see _ban_tagger)."""
+    return [f"  {count:>10,}  {safe_text(str(key), 150)}{tag(str(key)) if tag else ''}"
+            for key, count in counter.most_common(limit)] or ["  None observed"]
+
+
+BAN_TAG_LEGEND = ("Source lists mark an address [CURRENTLY BANNED] when the local fail2ban jail holds it now, "
+                  "or [BAN EVENT] when a ban was logged for it in this period.")
+
+
+def _ban_tagger(bans: Optional[BanData]):
+    """A `tag` for _top over a counter keyed by address; None when there is no ban data."""
+    return (lambda ip: ban_tag(ip, bans)) if bans is not None else None
 
 
 def _ban_count_text(bans: BanData) -> str:
@@ -3398,6 +3529,7 @@ def render_disposition_section(a: Analysis) -> list[str]:
     lines.extend(f"{key:<18} {a.disposition[key]:>12,}" for key in DISPOSITIONS)
     lines.append("Only this partition reconciles to requests. Security and UA signals overlap it.")
     lines.append("AUXILIARY includes feeds, embeds, REST, sitemap and configured error destinations.")
+    lines.append("HEAD_CHECK is a successful HEAD for a page (uptime monitors, link checkers): asked about, not fetched.")
     return lines
 
 
@@ -3459,8 +3591,9 @@ def render_manifest_coverage_section(a: Analysis, lookups: ManifestLookups) -> l
     return lines
 
 
-def render_front_section(a: Analysis, limit: int = 12) -> list[str]:
+def render_front_section(a: Analysis, limit: int = 12, bans: Optional[BanData] = None) -> list[str]:
     lines = ["FRONT SERVERS: REQUESTS ANSWERED WITHOUT REACHING THE ORIGIN", hr()]
+    tag = _ban_tagger(bans)
     if not a.edge_files:
         return lines + [f"No front-server logs in {EDGE_LOG_DIR} (optional; see README: front servers)."]
     lines.append(f"Answered at the front: {a.edge_answered:,}   "
@@ -3474,10 +3607,10 @@ def render_front_section(a: Analysis, limit: int = 12) -> list[str]:
     lines.append(f"Connections that never became a request (TLS/protocol errors): "
                  f"{sum(a.edge_conn_errors.values()):,} from {len(a.edge_conn_errors):,} sources; "
                  + (", ".join(f"{safe_text(k, 40)}={v:,}" for k, v in a.edge_conn_kinds.most_common(4)) or "none"))
-    lines.extend(["", "Refused at the front (4xx): top sources", *_top(a.edge_refused_ip, limit)])
+    lines.extend(["", "Refused at the front (4xx): top sources", *_top(a.edge_refused_ip, limit, tag)])
     lines.extend(["", "Refused at the front (4xx): top targets", *_top(a.edge_refused_target, limit)])
     if a.edge_conn_errors:
-        lines.extend(["", "TLS/protocol error sources", *_top(a.edge_conn_errors, min(limit, 8))])
+        lines.extend(["", "TLS/protocol error sources", *_top(a.edge_conn_errors, min(limit, 8), tag)])
     lines.extend(["", "Holding-page and front-only 200 answers by site", *_top(a.edge_holding, limit)])
     lines.extend(["", "Redirects at the front (mostly http -> https) by site", *_top(a.edge_redirect_site, 8)])
     lines.append("Front-answered requests are included in every total above; forwarded ones are not double counted.")
@@ -3517,7 +3650,7 @@ def render_ssh_section(bans: BanData, limit: int = 12) -> list[str]:
                  f"protocol scans: {sum(bans.ssh_scans.values()):,}   distinct sources: {len(sources):,}")
     if bans.ssh_front:
         lines.append("Failed authentications by server: " + ", ".join(f"{k} {v:,}" for k, v in sorted(bans.ssh_front.items())))
-    lines.extend(["", "Top SSH sources (all failure kinds; kinds overlap)", *_top(sources, limit)])
+    lines.extend(["", "Top SSH sources (all failure kinds; kinds overlap)", *_top(sources, limit, _ban_tagger(bans))])
     lines.extend(["", "Top usernames tried", *_top(bans.ssh_users, limit)])
     lines.append("")
     lines.append("fail2ban bans in window: " + (", ".join(f"{k}={v:,}" for k, v in bans.f2b_jails.most_common())
@@ -3591,18 +3724,21 @@ def render_report(a: Analysis, bans: BanData, networks: NetworkClassifier,
                   *[f"  {w}  {ip:<40} {d}" for w, ip, d in a.wplogin_accepted[-10:]],
                   "Other wp-login.php actions answered 302 (password reset, registration, post password): "
                   + (", ".join(f"{k}={v:,}" for k, v in a.wplogin_redirected_actions.most_common()) or "none"),
-                  "Top wp-login.php sources:", *_top(a.wplogin_ip, 10),
+                  "Top wp-login.php sources:", *_top(a.wplogin_ip, 10, _ban_tagger(bans)),
                   "", "SERVER ERROR ENDPOINTS", hr(), *_top(a.server_error_url),
-                  "", *render_bypass_section(a), "", *render_front_section(a), "", *render_ssh_section(bans),
+                  "", *render_bypass_section(a), "", *render_front_section(a, bans=bans), "", *render_ssh_section(bans),
                   "", *render_manifest_coverage_section(a, lookups),
-                  "", "NETWORK COVERAGE", hr(), *networks.coverage_notes,
+                  "", "NETWORK COVERAGE", hr(), *networks.coverage_notes, *geoip_coverage_notes(),
                   "", "BAN STATE", hr(),
                   "Current bans: " + (str(len(bans.current)) if bans.current is not None else "UNKNOWN") + " ("+bans.current_source+")",
-                  "Ban-log events: " + _ban_count_text(bans), *bans.warnings,
+                  "Ban-log events: " + _ban_count_text(bans), BAN_TAG_LEGEND, *bans.warnings,
                   "", "PARSER / INPUT DIAGNOSTICS", hr(),
                   f"Discovered={a.files_discovered}; skipped as older than the period={a.files_skipped}; "
                   f"opened={a.files_opened}; complete={a.files_scanned}; failed/partial={len(a.file_errors)}",
-                  f"Undated lines in scanned inputs: {a.undated_lines_seen:,} (not assigned to a period)"])
+                  f"Undated lines next to this period's lines (placed by the nearest dated line in the same file): "
+                  f"{a.undated_lines_near:,}",
+                  f"Undated lines in every scanned file, whatever the period: {a.undated_lines_seen:,}; "
+                  f"of those, with no dated line nearby: {a.undated_lines_unplaced:,}"])
     for path, error in sorted(a.file_errors.items()):
         lines.append(f"FAILED/PARTIAL {safe_text(path, 180)}: {safe_text(error, 250)}")
     for filename, reason, raw in a.unparsed_samples[:max(0, show_unparsed)]:
@@ -3651,21 +3787,23 @@ def run_heatmap_view(a: Analysis) -> None:
 
 
 def run_security_view(a: Analysis, networks: NetworkClassifier, bans: BanData, show_unparsed: int = 0) -> None:
+    tag = _ban_tagger(bans)
     sections = [f"SECURITY OVERVIEW {RELEASE}: {a.window.exact_label}", hr(),
                 f"Parsed={a.total:,}; probes={a.signals['SECURITY_PROBE']:,}; bots={a.signals['BOT_UA']:,}; 5xx={a.signals['SERVER_ERROR']:,}",
-                "", *render_bypass_section(a, 20), "", *render_front_section(a, 20), "", *render_ssh_section(bans, 20),
+                "", *render_bypass_section(a, 20), "", *render_front_section(a, 20, bans), "", *render_ssh_section(bans, 20),
                 "", *render_containment_section(a, bans), "", *render_probe_details(a),
                 "", *render_probe_details(a, only_2xx=False), "", *render_fleet_section(detect_fleets(a, networks), 20),
-                "", "TOP PROBE SOURCES", hr(), *_top(a.probe_ip, 20),
+                *geoip_coverage_notes(),
+                "", "TOP PROBE SOURCES", hr(), *_top(a.probe_ip, 20, tag),
                 "", "TOP PROBED ENDPOINTS", hr(), *_top(a.probe_url, 20),
                 "", "PROBE SOURCE NETWORKS", hr(), *_top(networks.provider_coverage(a.probe_ip), 12),
-                "", "WP-LOGIN SOURCES", hr(), *_top(a.wplogin_ip, 15),
+                "", "WP-LOGIN SOURCES", hr(), *_top(a.wplogin_ip, 15, tag),
                 "", "SERVER ERROR ENDPOINTS", hr(), *_top(a.server_error_url, 20),
                 "", "REPEATED WORDLIST-LIKE PATH HITS (NOT PROOF OF SCANNING)", hr(),
-                *_top(Counter({ip:n for ip,n in a.wordlist.items() if n >= 5}), 20),
+                *_top(Counter({ip:n for ip,n in a.wordlist.items() if n >= 5}), 20, tag),
                 "", "BAN STATE", hr(), "Current state: " + bans.current_source,
                 "Known current bans: " + (str(len(bans.current)) if bans.current is not None else "UNKNOWN"),
-                "Ban history: " + _ban_count_text(bans), *bans.warnings,
+                "Ban history: " + _ban_count_text(bans), BAN_TAG_LEGEND, *bans.warnings,
                 "", *["WARNING: "+w for w in a.warnings]]
     for filename, reason, raw in a.unparsed_samples[:max(0, show_unparsed)]:
         sections.append(f"[{safe_text(filename)}] {reason}: {safe_text(raw,500)}")
@@ -3751,7 +3889,8 @@ def analysis_document(a: Analysis, lookups: ManifestLookups, networks: NetworkCl
                           "usernames": dict(bans.ssh_users), "fail2ban_bans_by_jail": dict(bans.f2b_jails),
                           "haproxy_notices": [{"time": w, "server": f, "text": x} for w, f, x in bans.proxy_notices]},
             "unparsed_in_window": a.in_window_unparsed, "undated_input_lines": a.undated_lines_seen,
-            "warnings": a.warnings, "network_coverage": networks.coverage_notes,
+            "undated_lines_near_window": a.undated_lines_near, "undated_lines_unplaced": a.undated_lines_unplaced,
+            "warnings": a.warnings, "network_coverage": networks.coverage_notes + geoip_coverage_notes(),
             "limitations": "Origin log evidence is not proof of humans, rendering, common actor control, exposure, or completed downloads."}
 
 
@@ -3819,11 +3958,11 @@ def _run_window(command: str, window: TimeWindow, *, show_unparsed: int = 0,
         run_document_view(a)
     elif command == "front":
         print(f"FRONT SERVERS {RELEASE}: {window.exact_label}")
-        print("\n".join(["", *render_bypass_section(a, 25), "", *render_front_section(a, 25),
-                          "", *render_ssh_section(bans, 25)]))
+        print("\n".join(["", *render_bypass_section(a, 25), "", *render_front_section(a, 25, bans),
+                          "", *render_ssh_section(bans, 25), "", BAN_TAG_LEGEND]))
     elif command == "fleets":
         print(f"Client correlations {RELEASE}: {window.exact_label}")
-        print("\n".join(render_fleet_section(detect_fleets(a, networks), 20)))
+        print("\n".join([*render_fleet_section(detect_fleets(a, networks), 20), *geoip_coverage_notes()]))
     if command not in {"report", "custom", "security"}:
         for warning in a.warnings:
             print("WARNING: " + warning)
@@ -3840,20 +3979,12 @@ def run_custom(start_text: str, end_text: str, show_unparsed: int = 0) -> None:
     _run_window("custom", custom_window(start_text, end_text), show_unparsed=show_unparsed)
 
 
-def run_verify(name: str) -> None:
-    _run_window("verify", period_window(name))
-
-
 def run_heatmap(name: str = "weekly") -> None:
     _run_window("heatmap", period_window(name))
 
 
 def run_security(name: str = "24h", show_unparsed: int = 0) -> None:
     _run_window("security", period_window(name), show_unparsed=show_unparsed)
-
-
-def run_fleets(name: str = "weekly") -> None:
-    _run_window("fleets", period_window(name))
 
 
 def run_trends(*, json_path: str = "", bundle: bool = False) -> None:
@@ -3947,6 +4078,18 @@ def run_self_test() -> None:
             require(not manifest_from_payload({"sites": {}}).available, "empty manifest")
             require(networks.classify("34.250.1.2").provider == "AWS", "network longest prefix")
             require(parse_ban_timestamp("2026-09-10T11:00:00+02:00 Ban 8.8.8.8", end).hour == 9, "ban offset")
+            today = custom_window("09/Sep/2026", "10/Sep/2026", now=end)
+            require((today.start, today.end) == (end - timedelta(days=1, hours=12), end),
+                    "custom range ending today is clamped to the cutoff")
+            past = custom_window("01/Sep/2026", "02/Sep/2026", now=end)
+            require(past.end == datetime(2026, 9, 3, tzinfo=timezone.utc), "past custom range keeps its full last day")
+            try:
+                custom_window("11/Sep/2026", "12/Sep/2026", now=end)
+                require(False, "custom range starting after the cutoff is rejected")
+            except ValueError:
+                require(True, "custom range starting after the cutoff is rejected")
+            with patch.object(sys.modules[__name__], "AS_OF", end):
+                require(custom_window("10/Sep/2026", "10/Sep/2026").end == end, "custom range honours --as-of")
             before = WINDOW_ANCHOR
             set_window_anchor("sliding")
             set_window_anchor(before)
@@ -4011,12 +4154,106 @@ def run_self_test() -> None:
             b = analyze_window(window, manifest_from_payload({"sites": literal_sites}), networks, quiet=True, cutoff=end)
             require({p.event.log_domain: p.bucket for p in b.page_evidence}
                     == {v6a: "PAGE_IMAGE", v6b: "TEXT_ONLY"}, "IPv6 referrer isolation with manifest")
+
+            # An undated line is placed in a period by the dated line next to it.
+            earlier = TimeWindow("earlier", "Earlier", window.start - timedelta(days=1), window.start)
+            old = window.start - timedelta(hours=2)
+            log.write_text("".join([
+                "not a log line, ahead of every dated line\n",
+                _selftest_log_line("8.8.8.8", old, "GET /a/ HTTP/1.1", "200", browser),
+                "not a log line, after the earlier request\n",
+                _selftest_log_line("8.8.8.8", stamp, "GET /b/ HTTP/1.1", "200", browser),
+                "not a log line, after the recent request\n",
+            ]), encoding="utf-8")
+            both = analyze_windows([window, earlier], bare, networks, quiet=True, cutoff=end).analyses
+            recent, past = both[window.key], both[earlier.key]
+            require((recent.undated_lines_near, past.undated_lines_near) == (1, 2)
+                    and recent.undated_lines_seen == past.undated_lines_seen == 3
+                    and recent.undated_lines_unplaced == 0, "undated lines are placed per period")
+            log.write_text("no dated line anywhere\n" + _selftest_log_line("8.8.8.8", old, "GET /a/ HTTP/1.1", "200", browser),
+                           encoding="utf-8")
+            c = analyze_window(window, bare, networks, quiet=True, cutoff=end)
+            require(c.undated_lines_seen == 1 and c.undated_lines_near == 0
+                    and not any("undated" in w for w in c.warnings), "another period's undated line raises no warning here")
+            log.write_text("no dated line anywhere\n", encoding="utf-8")
+            c = analyze_window(window, bare, networks, quiet=True, cutoff=end)
+            require(c.undated_lines_unplaced == 1 and any("undated" in w for w in c.warnings),
+                    "an undated line that cannot be placed warns in every period")
     _self_test_config(require)
     _self_test_wp_config(require)
     _self_test_front(window, require)
     _self_test_parsing(window, require)
     _self_test_threads(require)
+    _self_test_azure(require)
     print(f"{PROGRAM} {RELEASE} self-test passed ({checks} offline checks).")
+
+
+def _self_test_azure(require) -> None:
+    """Azure list lookup order and errors, with every download mocked."""
+    from unittest.mock import patch
+    good = json.dumps({"changeNumber": 1, "cloud": "Public", "values": [
+        {"name": "AzureCloud", "properties": {"addressPrefixes": ["20.0.0.0/8", "2603:1000::/24"]}}]}).encode()
+    today = date(2026, 12, 21)
+    calls: list[str] = []
+
+    def not_found(url: str) -> urllib.error.HTTPError:
+        return urllib.error.HTTPError(url, 404, "Not Found", None, None)
+
+    def weekly(url: str, timeout: int = 30) -> bytes:
+        calls.append(url)
+        if url.endswith("ServiceTags_Public_20261214.json"):
+            return good
+        raise not_found(url)
+
+    with patch.dict(os.environ, {"WTE_AZURE_SERVICE_TAGS": ""}), patch(f"{__name__}._http_bytes", weekly):
+        payload, url = _fetch_azure(today=today)
+    require(url.startswith(AZURE_SERVICE_TAGS_FOLDER) and url.endswith("_20261214.json") and len(calls) == 8
+            and _prefixes_azure(payload)[0] == ("20.0.0.0/8", "Microsoft Azure"),
+            "Azure: newest dated file found in the download folder without the page")
+
+    calls.clear()
+    linked = AZURE_SERVICE_TAGS_FOLDER.replace("/", "\\u002f") + "ServiceTags_Public_20261130.json"
+    page = f'<script>{{"files":[{{"url":"{linked}"}}]}}</script>'.encode()
+
+    def folder_down(url: str, timeout: int = 30) -> bytes:
+        calls.append(url)
+        if url == AZURE_SERVICE_TAGS_PAGE:
+            return page
+        if url.endswith("_20261130.json") and len(calls) > 2:
+            return good
+        raise urllib.error.URLError("connection refused")
+
+    with patch.dict(os.environ, {"WTE_AZURE_SERVICE_TAGS": ""}), patch(f"{__name__}._http_bytes", folder_down):
+        payload, url = _fetch_azure(today=today)
+    require(url.endswith("_20261130.json") and len(calls) == 3,
+            "Azure: a network error stops date probing at once and falls back to the page's escaped link")
+
+    def all_down(url: str, timeout: int = 30) -> bytes:
+        raise urllib.error.URLError("no route to host") if url == AZURE_SERVICE_TAGS_PAGE else not_found(url)
+
+    with patch.dict(os.environ, {"WTE_AZURE_SERVICE_TAGS": ""}), patch(f"{__name__}._http_bytes", all_down):
+        try:
+            _fetch_azure(today=today)
+            message = ""
+        except ValueError as exc:
+            message = str(exc)
+    require("last 35 days" in message and "no route to host" in message and "WTE_AZURE_SERVICE_TAGS" in message,
+            "Azure: total failure names each attempt and the manual fix")
+
+    with tempfile.TemporaryDirectory(prefix="wte-selftest-azure-") as folder:
+        saved = Path(folder, "tags.json")
+        saved.write_bytes(good)
+        with patch.dict(os.environ, {"WTE_AZURE_SERVICE_TAGS": str(saved)}), patch(f"{__name__}._http_bytes", all_down):
+            payload, url = _fetch_azure(today=today)
+        require(url == str(saved) and payload["changeNumber"] == 1, "Azure: WTE_AZURE_SERVICE_TAGS reads a saved file")
+        saved.write_bytes(good.replace(b'"Public"', b'"AzureGovernment"'))
+        with patch.dict(os.environ, {"WTE_AZURE_SERVICE_TAGS": str(saved)}):
+            try:
+                _fetch_azure(today=today)
+                rejected = False
+            except ValueError as exc:
+                rejected = "not Public" in str(exc)
+        require(rejected, "Azure: a non-public cloud's file is refused")
 
 
 def _self_test_config(require) -> None:
@@ -4161,6 +4398,9 @@ def _self_test_front(window: TimeWindow, require) -> None:
             require(len(bans.proxy_notices) == 1 and "198.51.100.77" not in bans.ssh_failed, "notices and window bounds")
             text = render_report(a, bans, networks, lookups)
             require("MISMATCH" not in text and "SSH, FAIL2BAN" in text, "front-server report rendering")
+            held = BanData(current={"2001:db8::1"})
+            require(ban_tag("2001:0db8:0::1", held) == " [CURRENTLY BANNED]" and ban_tag("192.0.2.9", bans) == ""
+                    and "198.51.100.7 [BAN EVENT]" in text and BAN_TAG_LEGEND in text, "banned sources are marked in the lists")
             require(site_from_host("[2001:db8::1]:443", end) == "2001:db8::1", "bracketed IPv6 host")
             for kind in ("processes", "threads"):
                 with patch.multiple(sys.modules[__name__], WORKERS=3, PARALLEL_MIN_BYTES=0, PARALLEL_CHUNK_LINES=2,
@@ -4218,8 +4458,20 @@ def _self_test_front(window: TimeWindow, require) -> None:
                     "requests that skipped the front servers")
             require(len(b.wplogin_accepted) == 1 and b.wplogin_accepted[0][1] == "10.20.1.2", "accepted logins")
             _LOCAL_PEERS = None
-            require(not is_external_referrer("https://example.net/x", {"example.com"})
-                    and is_external_referrer("https://evil-example.net/", {"example.com"}), "twin referrers")
+            require(not is_external_referrer("https://example.com/x", {"example.com"})
+                    and not is_external_referrer("https://www.example.com/", {"example.com"})
+                    and not is_external_referrer("https://blog.example.com/", {"example.com"})
+                    and not is_external_referrer("http://192.168.1.1/", {"192.168.1.1"}),
+                    "owned hosts and their subdomains are internal referrers")
+            require(is_external_referrer("https://example.net/x", {"example.com"})
+                    and is_external_referrer("https://evil-example.net/", {"example.com"})
+                    and is_external_referrer("https://sub.example.co.uk/x", {"sub.example.com"})
+                    and is_external_referrer("https://www.example.com.au/", {"example.co.uk"})
+                    and is_external_referrer("https://other.example.co.uk/", {"example.com"})
+                    and is_external_referrer("https://example.evil.net/", {"example.com"})
+                    and is_external_referrer("https://notexample.com/", {"example.com"})
+                    and is_external_referrer("http://192.168.1.9/", {"192.168.1.1"}),
+                    "look-alike hosts under another ending are outside referrers")
 
 
 def _self_test_parsing(window: TimeWindow, require) -> None:
@@ -4277,6 +4529,26 @@ def _self_test_parsing(window: TimeWindow, require) -> None:
 
     require(_address_set("test", "2001:DB8::1, ::ffff:192.0.2.5 [2001:db8:0:0::2]", warn=False)
             == {"2001:db8::1", "192.0.2.5", "2001:db8::2"}, "address spellings normalised")
+
+    checks = Analysis(window)
+    for method in ("HEAD", "GET"):
+        line = f'example.com 192.0.2.3 - - [{stamp}] "{method} / HTTP/1.1" 200 0 "-" "{browser}"'
+        process_record(checks, record(line), lookups, networks, set())
+    require(checks.disposition["HEAD_CHECK"] == 1 and checks.disposition["PAGE_CANDIDATE"] == 1
+            and not checks.disposition["OTHER"], "a HEAD for a page has its own disposition")
+    require(classify_target("GET", "/wp-admin/admin-ajax.php?action=x", "").category == "ADMIN"
+            and classify_target("GET", "/wp-json/wp/v2/posts", "").category == "API"
+            and classify_target("GET", "/robots.txt", "").category == "AUXILIARY", "admin-ajax is ADMIN, never AUXILIARY")
+
+    from unittest.mock import patch
+    command = shutil.which("true") or sys.executable  # any executable: only the budget is under test
+    with patch.multiple(sys.modules[__name__], GEOIP_CMD=command, GEOIP_DB="", GEOIP_COMMAND_BUDGET=1, GEO_CACHE={},
+                        _GEOIP_READER=None, _GEOIP_READER_TRIED=True, _GEOIP_COMMAND_CALLS=0, _GEOIP_SKIPPED=0):
+        require(not geoip_coverage_notes() and geoip("192.0.2.10") != GEOIP_SKIPPED_LABEL
+                and not geoip_coverage_notes(), "GeoIP lookups inside the command budget carry no note")
+        require(geoip("192.0.2.11") == geoip("192.0.2.11") == GEOIP_SKIPPED_LABEL
+                and len(geoip_coverage_notes()) == 1 and "1 further" in geoip_coverage_notes()[0],
+                "GeoIP lookups past the command budget are counted once and reported")
 
 
 def _self_test_threads(require) -> None:
